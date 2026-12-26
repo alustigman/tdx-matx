@@ -12,7 +12,9 @@
 // @enable filter_width if quality high
 // Blender's Bump: perturbs the normal as if the surface were displaced by height (connect a
 // texture's fac), without moving geometry. distance is how far the height reaches, strength
-// blends the effect in, invert makes bumps into dents.
+// blends the effect in, invert makes bumps into dents. On a back face the bumps rise towards the
+// viewer; the result still points to the geometry's outer side there, like every normal between
+// nodes, because the shading nodes are the ones that turn it to the camera side.
 // quality low measures the height's slope between the pixels of each 2x2 block, so fine detail
 // looks blocky up close. quality high evaluates the graph feeding height again as at the pixel
 // filter_width of a pixel to the right and above (height_dx, height_dy): smooth and exact for any
@@ -37,9 +39,14 @@ void matx_Bump(int invert, int quality, float strength, float dist, float filter
 		dH = vec2(height_dx, height_dy) - height;
 		width = filter_width;
 	}
+	// a filter width of 0 measures no slope: what is left of dH is rounding noise
+	if (width <= 0.0)
+		dH = vec2(0.0);
 	vec3 surfgrad = dH.x * Rx + dH.y * Ry;
 	vec3 bumped = width * abs(det) * N - dist * sign(det) * surfgrad;
 	bumped = dot(bumped, bumped) > 0.0 ? normalize(bumped) : N;
 	vec3 blended = mix(N, bumped, max(strength, 0.0));
 	result = dot(blended, blended) > 0.0 ? normalize(blended) : N;
+	if (!front)
+		result = -result;
 }

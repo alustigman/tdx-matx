@@ -1,7 +1,7 @@
 """
 Builds the tdx-matx library inside the `matx` COMP (op shortcut `Matx`) from the repo files.
 
-	core/      Text DATs synced to core/*.py (created by hand once, see bootstrap in README)
+	core/      Text DATs synced to core/*.py (created by hand once, saved in the .toe)
 	snippets/  one Text DAT per glsl/nodes/*.glsl (named after its @type) and per
 	           glsl/lib/*.glsl (named lib_<name>), synced to the files
 	nodes/     one node COMP per snippet, plus EvaluateShader
@@ -454,15 +454,22 @@ def _first_output(comp: COMP) -> str:
 
 
 def _ensure_preview_scene(preview: COMP) -> OP:
-	"""A Geometry COMP holding a plane shaded by glsl_mat, right of it. Returns the Geometry COMP,
+	"""A Geometry COMP holding a plane with tangents shaded by glsl_mat, right of it. Returns the Geometry COMP,
 	whose viewer is the preview (interactive: pan, orbit and zoom with the viewer's own camera)."""
 	geo = preview.op('geo1')
 	if geo is None:
 		geo = preview.create(geometryCOMP, 'geo1')
 		for c in list(geo.children):   # the default torus renders unless removed
 			c.destroy()
-		plane = geo.create(rectangleSOP, 'plane')
-		plane.render = plane.display = True
+		geo.create(rectangleSOP, 'plane')
+	plane, tangents = geo.op('plane'), geo.op('tangents')
+	if plane is not None and tangents is None:   # Normal Map needs the T attribute
+		tangents = geo.create(attributecreateSOP, 'tangents')
+		tangents.par.comptang = True
+		plane.outputConnectors[0].connect(tangents.inputConnectors[0])
+		plane.render = plane.display = False
+		tangents.render = tangents.display = True
+		_place_columns([[plane], [tangents]])
 	geo.par.material = 'glsl_mat'
 	mat = preview.op('glsl_mat')
 	_place_columns([[geo]], _snap(mat.nodeX + mat.nodeWidth + GRID))

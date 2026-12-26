@@ -14,12 +14,13 @@
 // scale and refract (as the IOR). dot_product, distance and length write Value and leave Vector at
 // 0; the other operations write Vector and leave Value at 0. Operations that can fail (divide,
 // project, normalize, modulo, wrap, snap) return 0 per component instead of NaN, as Blender's
-// safe_* variants do.
+// safe_* variants do. reflect and refract ignore a Vector B of 0.
 float matx_vm_safe_div(float a, float b) { return b != 0.0 ? a / b : 0.0; }
 vec3 matx_vm_safe_div(vec3 a, vec3 b)
 {
 	return vec3(matx_vm_safe_div(a.x, b.x), matx_vm_safe_div(a.y, b.y), matx_vm_safe_div(a.z, b.z));
 }
+vec3 matx_vm_safe_normalize(vec3 v) { return dot(v, v) != 0.0 ? normalize(v) : vec3(0.0); }
 float matx_vm_wrap(float v, float mx, float mn)
 {
 	float range = mx - mn;
@@ -46,14 +47,14 @@ void matx_VectorMath(int operation, vec3 vector_a, vec3 vector_b, vec3 vector_c,
 			vector = len2 != 0.0 ? b * (dot(a, b) / len2) : vec3(0.0);
 			break;
 		}
-		case MATX_VECTORMATH_OPERATION_REFLECT:       vector = reflect(a, normalize(b)); break;
-		case MATX_VECTORMATH_OPERATION_REFRACT:       vector = refract(a, normalize(b), scale); break;
+		case MATX_VECTORMATH_OPERATION_REFLECT:       vector = reflect(a, matx_vm_safe_normalize(b)); break;
+		case MATX_VECTORMATH_OPERATION_REFRACT:       vector = refract(a, matx_vm_safe_normalize(b), scale); break;
 		case MATX_VECTORMATH_OPERATION_FACEFORWARD:   vector = faceforward(a, b, c); break;
 		case MATX_VECTORMATH_OPERATION_DOT_PRODUCT:   value = dot(a, b); break;
 		case MATX_VECTORMATH_OPERATION_DISTANCE:      value = distance(a, b); break;
 		case MATX_VECTORMATH_OPERATION_LENGTH:        value = length(a); break;
 		case MATX_VECTORMATH_OPERATION_SCALE:         vector = a * scale; break;
-		case MATX_VECTORMATH_OPERATION_NORMALIZE:     vector = dot(a, a) != 0.0 ? normalize(a) : vec3(0.0); break;
+		case MATX_VECTORMATH_OPERATION_NORMALIZE:     vector = matx_vm_safe_normalize(a); break;
 		case MATX_VECTORMATH_OPERATION_ABSOLUTE:      vector = abs(a); break;
 		case MATX_VECTORMATH_OPERATION_MINIMUM:       vector = min(a, b); break;
 		case MATX_VECTORMATH_OPERATION_MAXIMUM:       vector = max(a, b); break;
