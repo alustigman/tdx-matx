@@ -12,7 +12,8 @@ Run from a terminal at the repository root, after baking:
 
 The version is the newest CHANGELOG.md entry (the same one the bake stamps on the tox). Needs the
 GitHub CLI, `gh`, signed in (`gh auth login`). Refuses to publish when the tree is dirty, the branch
-is not main or not pushed, the tag exists, or the tox is older than the last commit.
+is not main or not pushed, the version is already released, or the tox is older than the last commit.
+When a run stopped after tagging (GitHub unreachable, say), run it again: it picks up from the tag.
 """
 import argparse
 import os
@@ -43,6 +44,14 @@ def git(*args):
 	return subprocess.run(('git',) + args, cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def can_resume(tag):
+	"""Whether tag is what an interrupted run left behind: on the current commit, without a release."""
+	if not git('tag', '--list', tag) or git('rev-list', '-n', '1', tag) != git('rev-parse', 'HEAD'):
+		return False
+	return shutil.which('gh') is not None and subprocess.run(
+		['gh', 'release', 'view', tag], cwd=ROOT, capture_output=True).returncode != 0
+
+
 def check(tox, branch, dry_run):
 	"""Returns (version, notes) once everything is ready to publish; raises ReleaseError otherwise."""
 	with open(CHANGELOG, encoding='utf-8') as f:
@@ -64,7 +73,8 @@ def check(tox, branch, dry_run):
 		raise ReleaseError('%s has commits origin does not: push it first' % branch)
 	if git('rev-list', 'HEAD..origin/%s' % branch):
 		raise ReleaseError('origin/%s has commits this checkout does not: pull first' % branch)
-	if git('tag', '--list', tag) or git('ls-remote', '--tags', 'origin', 'refs/tags/' + tag):
+	if ((git('tag', '--list', tag) or git('ls-remote', '--tags', 'origin', 'refs/tags/' + tag))
+			and not can_resume(tag)):
 		raise ReleaseError('tag %s exists: add a new CHANGELOG.md entry for the next version' % tag)
 
 	if not os.path.isfile(tox):
@@ -93,6 +103,8 @@ def publish(version, notes, tox, dry_run):
 		['git', 'push', 'origin', tag],
 		['gh', 'release', 'create', tag, asset, '--verify-tag', '--title', 'MATX %s' % tag, '--notes-file', '<notes>'],
 	]
+	if git('tag', '--list', tag):   # an interrupted run made it (see can_resume)
+		steps = steps[1:]
 	print('release %s from %s (%s)' % (tag, git('rev-parse', '--short', 'HEAD'), os.path.relpath(tox, ROOT)))
 	print('asset: %s' % os.path.relpath(asset, ROOT))
 	print('notes:\n' + '\n'.join('  ' + line for line in notes.splitlines()))
