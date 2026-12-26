@@ -7,7 +7,8 @@ a (name, op, par, page) table of the value uniforms (Value/RGB nodes with As Uni
 the DAT named `attribs` a (name, type) table of the geometry attributes the vertex shader reads
 with TDAttrib_<Name>(). The COMP's `sampler_exec`, `uniform_exec` and `attrib_exec` DAT Executes
 call apply_samplers() / apply_uniforms() / apply_attribs() when a table changes, which bind
-them on glsl_mat's Samplers, Colors, Vectors and Attributes pages.
+them on glsl_mat's Samplers, Colors, Vectors and Attributes pages. A table that cooks also binds
+them a frame later, because a DAT Execute misses the first cook of a loaded or copied COMP.
 
 When the graph is missing or cannot be generated (for example a sampler has no TOP) the shader DATs output codegen.fallback() instead and report why. The GLSL
 MAT must never receive empty source: TouchDesigner crashes cooking a rendered GLSL MAT whose
@@ -45,7 +46,8 @@ def onCook(scriptOp: scriptDAT) -> None:
 		problem = 'Connect a shader or any node output to the Surface input'
 	else:
 		try:
-			graph = matx.parse_graph(src.text)
+			# ids that do not depend on the session, so the bindings saved on glsl_mat stay valid
+			graph = matx.renumber_graph(matx.parse_graph(src.text))
 			snippets, lib = load_library(op.Matx.op('snippets'))
 			result = codegen.generate(graph, snippets, lib)
 		except Exception as e:
@@ -57,6 +59,10 @@ def onCook(scriptOp: scriptDAT) -> None:
 		scriptOp.appendRow(BINDING_TABLES[scriptOp.name])
 		for row in (result[scriptOp.name] if result else []):
 			scriptOp.appendRow(row)
+		# The DAT Executes miss the first cook of a table: when the project opens, and in a COMP that
+		# was just copied, loaded or created. Bind once more when this cook is over.
+		run("op.Matx.op('core/td_builder').module.bind_evaluate(args[0]) if args[0].valid else None",
+		    scriptOp.parent(), delayFrames=1)
 		return
 
 	if result is None:
