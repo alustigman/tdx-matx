@@ -24,6 +24,13 @@ void matx_PBR(vec3 base_color, float metallic, float roughness, float specular_l
 {
 	vec4 vertColor = TDPixelColor(iVert.color);
 
+#ifdef MATX_TRACE
+	// ambient occlusion and shadows come from the traced rays
+	alpha = clamp(alpha * vertColor.a, 0.0, 1.0);
+	bsdf = MatxClosure(base_color * vertColor.rgb, clamp(metallic, 0.0, 1.0), clamp(roughness, 0.0, 1.0),
+	                   max(specular_level, 0.0), matx_shading_normal(normal), emission * emission_strength,
+	                   alpha, alpha);
+#else
 	// 0.08 is the value for dielectric specular that
 	// Substance Designer uses for its top end.
 	float specLevel = 0.08 * specular_level;
@@ -37,4 +44,5 @@ void matx_PBR(vec3 base_color, float metallic, float roughness, float specular_l
 	                                  ambient_occlusion, shadow_strength, shadow_color)
 	                + emission * emission_strength;
 	bsdf.alpha = finalBaseColor.a;
+#endif
 }

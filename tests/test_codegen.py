@@ -411,6 +411,102 @@ class Codegen(unittest.TestCase):
 		self.assertIn('matxAtPixel(vec2(n_k_value_out, 0.0));', p)   # a wired filter width
 
 
+class Library(unittest.TestCase):
+	"""generate_library(): the materials of a path tracer."""
+
+	def _single(self, node_type, out, **node):
+		return {'version': 1, 'nodes': {'n1': dict({'type': node_type, 'inputs': {}}, **node)}, 'output': ['n1', out]}
+
+	def test_target_branches(self):
+		text = 'a\n#ifdef MATX_TRACE\nt\n#if X\ntx\n#else\nty\n#endif\n#else\nr\n#endif\n#ifndef MATX_TRACE\nr2\n#endif\nb\n'
+		self.assertEqual(codegen.for_target(text, True), 'a\nt\n#if X\ntx\n#else\nty\n#endif\nb\n')
+		self.assertEqual(codegen.for_target(text, False), 'a\nr\nr2\nb\n')
+		for bad in ('#ifdef MATX_TRACE\n', '#endif // MATX_TRACE\n', '#ifdef MATX_TRACE\n#elif X\n#endif\n'):
+			with self.assertRaises(codegen.MatxError):
+				codegen.for_target(bad, True)
+
+	def test_every_snippet_generates(self):
+		"""Each node type alone, through every output: nothing of the raster stages is left, and the
+		nodes that need the lit colour say so. The GLSL MAT never sees the path tracer's branches."""
+		unsupported = set()
+		for t, sn in SNIPS.items():
+			for (_, out) in sn['outs']:
+				g = self._single(t, out, samplers={name: '/top' for (_, name) in sn['samplers']})
+				self.assertNotRegex(codegen.generate(g, SNIPS, LIB)['pixel'], r'MATX_TRACE|matxIncoming|matxHit')
+				try:
+					code = codegen.generate_library([g], SNIPS, LIB)['library']
+				except codegen.MatxError as e:
+					self.assertIn('no path tracer version', str(e))
+					unsupported.add(t)
+					continue
+				code = re.sub(r'//[^\n]*', '', code)
+				self.assertNotRegex(code, codegen.RASTER_ONLY)
+				self.assertNotIn('MATX_TRACE', code)
+				self.assertNotIn('radiance', code)
+				self.assertNotIn('uniform ', code)   # a GLSL POP declares them itself
+				self.assertIn('matx_%s(' % t, code)
+		self.assertEqual(unsupported, {'ToonBSDF', 'ShaderToRGB'})
+
+	def test_materials_share_functions_not_variables(self):
+		r = codegen.generate_library([example(), example(), self._single('Value', 'value_out')], SNIPS, LIB)
+		code = r['library']
+		self.assertEqual(code.count('void matx_NoiseTexture('), 1)
+		self.assertEqual(code.count('const int MATX_NOISETEXTURE_TYPE_FBM ='), 1)
+		self.assertIn('const int MATX_NUM_MATERIALS = 3;', code)
+		for i in range(3):
+			self.assertIn('case %d: s = matx_material_%d(); break;' % (i, i), code)
+		self.assertIn('return m0_n_bsdf_bsdf;', code)
+		self.assertIn('return m1_n_bsdf_bsdf;', code)
+		self.assertIn('(vec4(vec3(m2_n1_value_out), 1.0)).rgb, 0.0,', code)   # a value is shaded as emission
+		self.assertEqual(r['attribs'], [['Tex', 'vec3']])
+		self.assertIn('case', codegen.generate_library([example()], SNIPS, LIB)['library'])
+		self.assertIn('MATX_NUM_MATERIALS = 0;', codegen.generate_library([], SNIPS, LIB)['library'])
+
+	def test_bump_always_repeats_the_height_graph(self):
+		for quality in ('low', 'high'):
+			g = {'version': 1, 'output': ['b', 'result'], 'nodes': {
+				'g': {'type': 'Geometry', 'inputs': {}},
+				'n': {'type': 'NoiseTexture', 'inputs': {'vector': ['g', 'object_position']}},
+				'b': {'type': 'Bump', 'menus': {'quality': quality}, 'inputs': {'height': ['n', 'fac'], 'filter_width': 0.25}}}}
+			code = codegen.generate_library([g], SNIPS, LIB)['library']
+			self.assertIn('matxAtPixel(vec2(0.25, 0.0));', code)
+			self.assertIn('m0_n_fac, m0_n_fac_dx0, m0_n_fac_dy0,', code)
+
+	def test_uniforms_and_samplers_are_per_material(self):
+		value = self._single('Value', 'value_out', uniforms={'value': ['/a', 'Value']})
+		color = self._single('RGB', 'color_out', uniforms={'color': ['/b', 'Color']})
+		image = self._single('Sampler', 'color', samplers={'image': '/top'})
+		r = codegen.generate_library([value, value, color, image], SNIPS, LIB)
+		self.assertEqual(r['uniforms'], [['uMatx_m0_n1_value', '/a', 'Value', 'vector', 'float'],
+		                                 ['uMatx_m1_n1_value', '/a', 'Value', 'vector', 'float'],
+		                                 ['uMatx_m2_n1_color', '/b', 'Color', 'color', 'vec4']])
+		self.assertEqual(r['samplers'], [['sMatx_m3_n1_image', '/top']])
+
+	def test_named_attributes_are_members(self):
+		def attribute(ty):
+			return self._single('Attribute', 'color', attribs={'attribute': ['Heat', ty]})
+		r = codegen.generate_library([attribute('float'), example()], SNIPS, LIB)
+		self.assertEqual(r['members'], [['attr_Heat', 'float']])
+		self.assertEqual(r['attribs'], [['Heat', 'float'], ['Tex', 'vec3']])
+		self.assertIn('#define MATX_HAS_attr_Heat\n', r['library'])
+		self.assertIn('\tv.attr_Heat = float(0.0);\n', r['library'])
+		with self.assertRaisesRegex(codegen.MatxError, 'material 1: attribute Heat is read as vec3'):
+			codegen.generate_library([attribute('float'), attribute('vec3')], SNIPS, LIB)
+
+	def test_errors_name_the_material(self):
+		for bad, message in (({'version': 1, 'nodes': {}, 'output': None, 'error': 'boom'}, 'boom'),
+		                     ({'version': 1, 'nodes': {}, 'output': None}, 'no output'),
+		                     (self._single('ToonBSDF', 'bsdf'), 'ToonBSDF has no path tracer version')):
+			with self.assertRaisesRegex(codegen.MatxError, 'material 1: .*' + message):
+				codegen.generate_library([example(), bad], SNIPS, LIB)
+
+	def test_raster_only_snippet_is_refused(self):
+		snip = codegen.parse_snippet('// @type Slope\n// @in float x = 0.0\n// @out float s\n'
+		                             'void matx_Slope(float x, out float s) { s = dFdx(x); }')
+		with self.assertRaisesRegex(codegen.MatxError, 'Slope uses dFdx'):
+			codegen.generate_library([self._single('Slope', 's')], dict(SNIPS, Slope=snip), LIB)
+
+
 class Graph(unittest.TestCase):
 	SPEC = {'type': 'MixColor', 'inputs': {'fac': 'float', 'a': 'vec3', 'b': 'vec3'},
 	        'outputs': {'result': 'vec3'}}

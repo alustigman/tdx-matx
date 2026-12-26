@@ -1,4 +1,5 @@
 // @requires view
+#ifndef MATX_TRACE
 // TouchDesigner's PBR lighting summed over every Light COMP and Environment Light COMP of the
 // render. `normal` is a world-space normal (any length); roughness 0 is not allowed by TD.
 vec3 matx_pbr_lighting(vec3 diffuseColor, vec3 specularColor, vec3 normal, float roughness,
@@ -30,3 +31,4 @@ vec3 matx_pbr_lighting(vec3 diffuseColor, vec3 specularColor, vec3 normal, float
 	}
 	return diffuseSum + specularSum;
 }
+#endif

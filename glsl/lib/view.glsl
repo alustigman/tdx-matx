@@ -3,7 +3,11 @@
 // Unit vector from the shaded point to the camera, in world space.
 vec3 matx_view_vector()
 {
+#ifdef MATX_TRACE
+	return matxIncoming;   // towards where the ray came from
+#else
 	return normalize(uTDMats[iVert.cameraIndex].camInverse[3].xyz - iVert.worldSpacePos.xyz);
+#endif
 }
 
 // The shading normal: unit length, and flipped on back faces so it faces the camera side.

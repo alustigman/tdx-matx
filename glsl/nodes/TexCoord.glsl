@@ -9,5 +9,9 @@
 void matx_TexCoord(vec3 value, out vec3 uv, out vec3 window)
 {
 	uv = value;
+#ifdef MATX_TRACE
+	window = vec3(matxWindow, 0.0);
+#else
 	window = vec3((gl_FragCoord.xy - uTDGeneral.viewport.xy) * uTDGeneral.viewport.zw, 0.0);
+#endif
 }

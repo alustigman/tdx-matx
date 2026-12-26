@@ -27,18 +27,29 @@ void matx_Bump(int invert, int quality, float strength, float dist, float filter
 	if (!front)
 		N = -N;
 	dist *= (invert == MATX_BUMP_INVERT_ON) ? -1.0 : 1.0;
+#ifdef MATX_TRACE
+	vec3 dPdx = matxHitDx.worldSpacePos;
+	vec3 dPdy = matxHitDy.worldSpacePos;
+#else
 	vec3 dPdx = dFdx(iVert.worldSpacePos.xyz);
 	vec3 dPdy = dFdy(iVert.worldSpacePos.xyz);
+#endif
 	vec3 Rx = cross(dPdy, N);
 	vec3 Ry = cross(N, dPdx);
 	float det = dot(dPdx, Rx);
 	// the height's change over one pixel (low), or over filter_width of one (high), along x and y
+#ifdef MATX_TRACE
+	// a path tracer has no neighbouring pixels to compare with: every quality is high
+	vec2 dH = vec2(height_dx, height_dy) - height;
+	float width = filter_width;
+#else
 	vec2 dH = vec2(dFdx(height), dFdy(height));
 	float width = 1.0;
 	if (quality == MATX_BUMP_QUALITY_HIGH) {
 		dH = vec2(height_dx, height_dy) - height;
 		width = filter_width;
 	}
+#endif
 	// a filter width of 0 measures no slope: what is left of dH is rounding noise
 	if (width <= 0.0)
 		dH = vec2(0.0);

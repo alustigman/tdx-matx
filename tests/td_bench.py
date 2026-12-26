@@ -9,8 +9,10 @@ EvaluateShader fed by the graph_json DAT. From a textport or a script:
 	H.sheet([(label, type, kwargs), ...], 'C:/tmp/sheet.png')   # contact sheet of rendered variants (POP plane)
 	H.use_ball(True)                      # a sphere instead of the SOP plane
 	H.check_values()                      # rendered values against known answers, {} when all match
+	H.compare_targets()                   # the path tracer library against the GLSL MAT, {} when equal
 """
 import json
+import math
 
 
 def set_graph(graph):
@@ -162,3 +164,174 @@ def use_ball(on=True):
 	geo = me.parent().op('geo_sop')
 	geo.op('sphere_ball').render = geo.op('sphere_ball').display = bool(on)
 	geo.op('rectangle_plane').render = geo.op('rectangle_plane').display = not on
+
+
+# Traces the POP plane (input 1, triangles) from the rig's camera, one ray per point of input 0 through
+# the pixels uPixels (first x, first y, step x, step y) of the render, uSide in a row, and outputs the
+# emission of material 0.
+TRACER = '''
+float matxRandom() { return 0.5; }
+
+MatxVertex corner(uint prim, uint k)
+{
+	uint p = TDInputPointIndex(1, prim * 3 + k);
+	MatxVertex v = matxVertex(TDIn_P(1, p), TDIn_N(1, p));
+	v.uv = TDIn_Tex(1, p);
+	v.color = TDIn_Color(1, p);
+	v.worldSpaceTangent = TDIn_T(1, p);
+#ifdef MATX_HAS_attr_Color
+	v.attr_Color = TDIn_Color(1, p);
+#endif
+	return v;
+}
+
+void main()
+{
+	uint id = TDIndex();
+	if (id >= TDNumElements())
+		return;
+	uint side = uint(uSide);
+	vec2 pixel = uPixels.xy + uPixels.zw * vec2(id % side, id / side) + 0.5;
+	matxWindow = pixel / uResolution;
+	matxTransforms.camInverse[3] = vec4(uCamera, 1.0);
+	matxTransforms.cam[3] = vec4(-uCamera, 1.0);
+	float size = 2.0 * uTan / uResolution.x;   // of a pixel at distance 1
+	vec3 ray = vec3((pixel - 0.5 * uResolution) * size, -1.0);
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q, uScene, gl_RayFlagsOpaqueEXT, 0xFF, uCamera, 0.001, normalize(ray), 100.0);
+	while (rayQueryProceedEXT(q)) {}
+	vec3 res = vec3(-1.0);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+	{
+		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+		matxSetTriangle(corner(prim, 0), corner(prim, 1), corner(prim, 2),
+		                rayQueryGetIntersectionBarycentricsEXT(q, true), ray,
+		                size * rayQueryGetIntersectionTEXT(q, true));
+		res = matxEval(0).emission;
+	}
+	P[id] = res;
+}
+'''
+
+
+def _varied_graph(node_type, out, menus=None):
+	"""node_type fed with values that change over the plane, through its output `out`."""
+	cg = op.Matx.op('core/codegen').module
+	snip = cg.parse_snippet(op.Matx.op('snippets').op(node_type).text)
+	inputs, floats, vectors = {}, 0, 0
+	for (ty, name, default) in snip['ins']:
+		if cg.is_color(ty, name):
+			inputs[name] = ['c', 'vector']
+		elif ty == 'vec3' and not isinstance(default, str):
+			# one alone: an operation on two equal vectors can be all rounding noise (modulo, snap)
+			inputs[name] = 0.37 if vectors else ['g', 'object_position']
+			vectors += 1
+		elif ty == 'float' and not floats:
+			inputs[name] = ['s', 'x']
+			floats += 1
+	extra = {'g': {'type': 'Geometry', 'inputs': {}},
+	         's': {'type': 'SeparateXYZ', 'inputs': {'vector': ['g', 'object_position']}},
+	         'c': {'type': 'VectorMath', 'inputs': {'vector_a': ['g', 'object_position'], 'vector_b': [0.6, 0.6, 0.4]}}}
+	if node_type == 'Bump':
+		extra['n'] = {'type': 'NoiseTexture', 'inputs': {'vector': ['g', 'object_position'], 'scale': 2.0, 'detail': 0.0}}
+		inputs = {'height': ['n', 'fac'], 'distance': 0.3}
+		menus = dict(menus or {}, quality='high')
+	if node_type == 'WhiteNoise':   # hashes the bits of its input: the last digit's rounding must not count
+		extra['k'] = {'type': 'VectorMath', 'menus': {'operation': 'snap'},
+		              'inputs': {'vector_a': ['g', 'object_position'], 'vector_b': 0.13}}
+		inputs = {'vector': ['k', 'vector']}
+	return node_graph(node_type, menus=menus, inputs=inputs, out=out, extra=extra)
+
+
+def compare_targets(types=None, all_menus=False, tolerance=0.005):
+	"""{type.output [menu item]: problem} where a node's value in the path tracer library, traced in a GLSL
+	POP with hardware rays, is not the one the GLSL MAT renders at the same pixels. all_menus: every
+	item of every menu instead of the defaults."""
+	import numpy as np
+	rig = me.parent()
+	core = op.Matx.op('core')
+	cg, cb = core.op('codegen').module, core.op('td_eval_callbacks').module
+	snippets, lib = cb.load_library(op.Matx.op('snippets'))
+	render, cam = rig.op('render1'), rig.op('cam1')
+	before = render.par.format.val, render.par.dither.eval()
+	made = []
+
+	def make(ty, name):
+		o = rig.create(ty, name)
+		o.nodeX, o.nodeY = 200 * len(made), -1200
+		made.append(o)
+		return o
+	bad = {}
+	try:
+		render.par.format, render.par.dither = 'rgba32float', False
+		w, h = render.width, render.height
+		# pixels in the plane's half of the render
+		side = 24
+		x0, y0, dx, dy = int(0.07 * w), int(0.12 * h), int(0.37 * w / side), int(0.76 * h / side)
+		px = [(x0 + dx * i, y0 + dy * j) for j in range(side) for i in range(side)]
+		rays = make(gridPOP, 'tmp_rays')
+		rays.par.rows = rays.par.cols = side
+		tri = make(convertPOP, 'tmp_plane')
+		tri.par.convert = 'quadstotriangles'
+		sel = make(selectPOP, 'tmp_select')
+		sel.par.pop = rig.op('geo_pop/null_out')
+		tri.inputConnectors[0].connect(sel)
+		pop = make(glslPOP, 'tmp_tracer')
+		pop.inputConnectors[0].connect(rays)
+		pop.inputConnectors[1].connect(tri)
+		pop.par.colpop, pop.par.asname, pop.par.outputattrs = tri, 'uScene', 'P'
+		pop.seq.vec.numBlocks = 5
+		for i, (name, ty, value) in enumerate((('uCamera', 'vec3', (cam.par.tx, cam.par.ty, cam.par.tz)),
+		                                       ('uResolution', 'vec2', (w, h)),
+		                                       ('uPixels', 'vec4', (x0, y0, dx, dy)), ('uSide', 'float', (side,)),
+		                                       ('uTan', 'float', (math.tan(math.radians(cam.par.fov / 2)),)))):
+			pop.par['vec%dname' % i], pop.par['vec%dtype' % i] = name, ty
+			for c, v in zip('xyzw', value):
+				pop.par['vec%dvalue%s' % (i, c)] = float(v)
+		for t in types or sorted(snippets):
+			sn = snippets[t]
+			if cg.CLOSURE in [i[0] for i in sn['ins']] or (cg.CLOSURE in [o[0] for o in sn['outs']] and t != 'EmissionShader'):
+				continue
+			variants = [None]
+			if all_menus and t != 'Bump':
+				variants += [{m: i} for (m, items) in sn['menus'] for i in items[1:]]
+			for menus in variants:
+				for (_, out) in sn['outs']:
+					name = '%s.%s%s' % (t, out, ' %s' % menus if menus else '')
+					graph = _varied_graph(t, out, menus)
+					problems = set_graph(graph)
+					if problems:
+						bad[name] = ('MAT', problems[:3])
+						continue
+					image = render.numpyArray()
+					expected = np.array([image[y, x, :3] for (x, y) in px])
+					try:
+						r = cg.generate_library([graph], snippets, lib)
+					except cg.MatxError as e:
+						bad[name] = str(e)
+						continue
+					pop.seq.sampler.numBlocks = max(1, len(r['samplers']))
+					for i, (uniform, path) in enumerate(r['samplers']):
+						pop.par['sampler%dname' % i], pop.par['sampler%dtop' % i] = uniform, path
+						pop.par['sampler%dextendu' % i] = pop.par['sampler%dextendv' % i] = 'repeat'
+					rig.op('tmp_tracer_compute').text = r['library'] + TRACER
+					pop.cook(force=True)
+					info = rig.op('tmp_tracer_info')
+					info.cook(force=True)
+					errors = [l for l in info.text.splitlines() if 'ERROR' in l]
+					if errors or pop.errors():
+						bad[name] = ('library', errors[:3] or pop.errors())
+						continue
+					got = np.array([tuple(p) for p in pop.points('P')])
+					off = ~(np.abs(got - expected) <= tolerance * np.maximum(1.0, np.abs(expected))).all(axis=1)
+					if off.any():
+						i = int(np.argmax(off))
+						bad[name] = ('%d of %d pixels differ' % (off.sum(), len(px)), 'MAT', expected[i].round(3).tolist(),
+						             'library', got[i].round(3).tolist())
+	finally:
+		render.par.format, render.par.dither = before
+		for o in reversed(made):
+			for d in list(o.docked):
+				d.destroy()
+			o.destroy()
+	return bad

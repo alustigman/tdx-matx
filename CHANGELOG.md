@@ -5,6 +5,11 @@ baked library, `MATX-v<version>.tox`, and the notes of its section below.
 
 ## [Unreleased]
 
+### Added
+
+- `generate_library()` in `core/codegen.py` turns graphs into materials for a path tracer running in a GLSL
+  POP: the nodes describe the surface a ray hit, and the path tracer lights it. Python only for now.
+
 ### Fixed
 
 - Materials keep their TOPs and uniforms (Sampler, Color Ramp, Triplanar, Normal Map, Time, As Uniform)

@@ -75,6 +75,25 @@ fed by any coordinate works, and nodes that do not depend on the pixel are not r
 `if`, this happens only while the node's menu holds one of the items; otherwise, or when the input
 does not depend on the pixel, `<input>_dx` and `<input>_dy` are the input itself. Within such a
 repetition, a nested differentiated input keeps its values at this pixel.
+
+There are two targets. generate() writes the vertex and pixel shaders of a GLSL MAT.
+generate_library() writes the materials of a path tracer: GLSL functions that tell what the surface
+is like where a ray hit, for a compute shader (a GLSL POP) that traces the rays and lights the
+surface itself. Snippets and helpers are shared. Where they have to differ they say so with
+
+    #ifdef MATX_TRACE       (or #ifndef MATX_TRACE)
+    ...
+    #else
+    ...
+    #endif
+
+which is resolved here, so neither target's source contains the other's branch. In a path tracer:
+
+- MatxClosure describes the surface instead of its lit colour (see TRACE_CLOSURE), so every snippet
+  with a closure socket needs a MATX_TRACE branch; one without cannot be used and says so.
+- The Vertex block is still read as `iVert.<member>` and TDFrontFacing() and uTDMats still work:
+  they are pointed at what the path tracer told about the hit (see TRACE_READS).
+- There are no screen derivatives: @differentiate always applies, whatever its `if`.
 """
 import re
 
@@ -128,6 +147,7 @@ PIXEL_READ = re.compile(r'\biVert\.|\bgl_FragCoord\b')
 # What an unconnected closure input is: no light and no coverage, so adding it changes nothing
 # and mixing towards it fades the surface out.
 EMPTY_CLOSURE = 'MatxClosure(vec3(0.0), 0.0)'
+EMPTY_TRACE_CLOSURE = 'MatxClosure(vec3(0.0), 0.0, 1.0, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0), 0.0, 0.0)'
 
 PIXEL_PREAMBLE = '''\
 struct MatxClosure {
@@ -383,6 +403,41 @@ def socket_kind(snip, type_, name):
 	return 'color' if is_color(type_, name) else 'vector'
 
 
+def for_target(text, trace):
+	"""text with its `#ifdef MATX_TRACE` and `#ifndef MATX_TRACE` blocks resolved: only the lines of
+	the target's branch are left. Every other preprocessor line is kept."""
+	if 'MATX_TRACE' not in text:
+		return text
+	out = []
+	stack = []   # per open #if: None for one that is not ours, else whether its lines are kept
+	for line in text.splitlines(True):
+		m = re.match(r'\s*#\s*(ifdef|ifndef|if|else|elif|endif)\b\s*(\w*)', line)
+		word = m.group(1) if m else None
+		if word in ('ifdef', 'ifndef', 'if'):
+			ours = word != 'if' and m.group(2) == 'MATX_TRACE'
+			stack.append((trace == (word == 'ifdef')) if ours else None)
+			if ours:
+				continue
+		elif word:
+			if not stack:
+				raise MatxError('#%s without #if' % word)
+			if stack[-1] is not None:
+				if word == 'elif':
+					raise MatxError('#elif cannot follow #ifdef MATX_TRACE')
+				if word == 'else':
+					stack[-1] = not stack[-1]
+				else:
+					stack.pop()
+				continue
+			if word == 'endif':
+				stack.pop()
+		if False not in stack:
+			out.append(line)
+	if stack:
+		raise MatxError('#if without #endif')
+	return ''.join(out)
+
+
 def _ident(node_id):
 	return re.sub(r'\W', '_', str(node_id))
 
@@ -422,7 +477,8 @@ def sort_graph(graph, root_id):
 	return order
 
 
-def _collect_lib(names, lib, seen, out):
+def _collect_lib(names, lib, seen, out, trace=False):
+	"""Appends (name, source for the target) of the helper libraries to out, dependencies first."""
 	for n in names:
 		if n in seen:
 			continue
@@ -435,8 +491,8 @@ def _collect_lib(names, lib, seen, out):
 			m = re.match(r'\s*//\s*@requires\s+(.*)$', line)
 			if m:
 				deps.extend(m.group(1).split())
-		_collect_lib(deps, lib, seen, out)
-		out.append(text.strip() + '\n')
+		_collect_lib(deps, lib, seen, out, trace)
+		out.append((n, for_target(text, trace).strip() + '\n'))
 
 
 # --------------------------------------------------------------------------
@@ -448,7 +504,24 @@ def generate(graph, snippets, lib=None):
 	attributes=[...], order=[...], samplers=[[uniform, TOP path], ...],
 	uniforms=[[uniform, op path, par name, 'color' | 'vector'], ...],
 	attribs=[[geometry attribute, MAT attribute type], ...])."""
-	lib = lib or {}
+	b = _build(graph, snippets, lib or {})
+	decls = [(ty, u) for (ty, u, _) in b['samplers']] + [(ty, u) for (ty, u, _, _, _) in b['uniforms']]
+	members = [ATTRIBUTES[a] for a in ATTRIBUTES if a in b['attrs']] + b['named']
+	pixel = _pixel(b['functions'], b['body'], members, surface_color(b['surface'], b['surface_type']), decls,
+	               b['repeats'])
+	return {'vertex': _vertex(members), 'pixel': pixel, 'attributes': b['attrs'], 'order': b['order'],
+	        'samplers': [[u, path] for (_, u, path) in b['samplers']],
+	        'uniforms': [[u, path, par, page] for (_, u, path, par, page) in b['uniforms']],
+	        'attribs': [[name, MAT_ATTRIB_TYPE[ty]] for name, ty in b['geo'].items()]}
+
+
+def _build(graph, snippets, lib, trace=False):
+	"""What both targets need of a graph. Returns dict(body=[lines calling the nodes], functions=[(key,
+	source)] of the helpers and node functions the body calls in the order to emit them, surface=the
+	output's variable, surface_type, order, attrs, named=[(glsl type, Vertex member, vertex expression)],
+	geo={geometry attribute: abstract type}, samplers=[(glsl type, uniform, TOP path)],
+	uniforms=[(glsl type, uniform, op path, par name, MAT page)], repeats=whether an input is
+	differentiated)."""
 	if graph.get('error'):
 		raise MatxError('upstream node failed: ' + graph['error'])
 	nodes = graph['nodes']
@@ -461,9 +534,10 @@ def generate(graph, snippets, lib=None):
 
 	order = sort_graph(graph, root)
 	used_types = []
-	attrs = list(SURFACE_ATTRS)
-	libs = []
+	attrs = [] if trace else list(SURFACE_ATTRS)
+	libs = []        # (name, source) of the helper libraries, dependencies first
 	seen_lib = set()
+	source = {}      # node type -> its function's source for the target
 	body = []
 	out_types = {}   # var name -> glsl abstract type
 	samplers = []    # (glsl type, uniform name, TOP path)
@@ -496,10 +570,13 @@ def generate(graph, snippets, lib=None):
 			used_types.append(t)
 			for a in sn['attrs']:
 				use_attr(a)
-			_collect_lib(sn['requires'], lib, seen_lib, libs)
+			_collect_lib(sn['requires'], lib, seen_lib, libs, trace)
 			own = []
-			_collect_lib(sn['requires'], lib, set(), own)
-			reads_pixel[t] = any(PIXEL_READ.search(s) for s in [sn['body']] + own)
+			_collect_lib(sn['requires'], lib, set(), own, trace)
+			source[t] = for_target(sn['body'], trace)
+			if trace and source[t] == sn['body'] and CLOSURE in [i[0] for i in sn['ins'] + sn['outs']]:
+				raise MatxError('node %s: %s has no path tracer version, it needs the lit colour' % (nid, t))
+			reads_pixel[t] = any(PIXEL_READ.search(s) for s in [source[t]] + [s for (_, s) in own])
 		vary = reads_pixel[t] or bool(sn['attribs'])
 
 		args = []
@@ -551,7 +628,7 @@ def generate(graph, snippets, lib=None):
 					args.append(uniform)
 				continue
 			if v is None and ty == CLOSURE:
-				args.append(EMPTY_CLOSURE)   # an unconnected shader input
+				args.append(EMPTY_TRACE_CLOSURE if trace else EMPTY_CLOSURE)   # an unconnected shader input
 				continue
 			if v is None:
 				raise MatxError('node %s (%s): input %r has no value' % (nid, t, name))
@@ -575,7 +652,7 @@ def generate(graph, snippets, lib=None):
 		diffs = {}   # argument index -> (argument index of `by` or None, whether it applies now)
 		for name, (by, menu, items) in sn['differentiate'].items():
 			chosen = node.get('menus', {}).get(menu, dict(sn['menus'])[menu][0]) if menu else None
-			diffs[at[name]] = (at[by] if by else None, menu is None or chosen in items)
+			diffs[at[name]] = (at[by] if by else None, trace or menu is None or chosen in items)
 		outs = []
 		for (ty, name) in sn['outs']:
 			var = _var(nid, name)
@@ -636,14 +713,14 @@ def generate(graph, snippets, lib=None):
 	key = _var(root, socket)
 	if key not in out_types:
 		raise MatxError('node %s (%s) has no output %r' % (root, nodes[root]['type'], socket))
-	decls = [(ty, u) for (ty, u, _) in samplers] + [(ty, u) for (ty, u, _, _, _) in uniforms]
-	members = [ATTRIBUTES[a] for a in ATTRIBUTES if a in attrs] + named
-	pixel = _pixel(snippets, body, members, libs, used_types, surface_color(key, out_types[key]), decls,
-	               bool(repeats))
-	return {'vertex': _vertex(members), 'pixel': pixel, 'attributes': attrs, 'order': order,
-	        'samplers': [[u, path] for (_, u, path) in samplers],
-	        'uniforms': [[u, path, par, page] for (_, u, path, par, page) in uniforms],
-	        'attribs': [[name, MAT_ATTRIB_TYPE[ty]] for name, ty in geo.items()]}
+	functions = [('lib ' + name, text) for (name, text) in libs]
+	for t in used_types:
+		consts = ['const int %s = %d;' % (menu_constant(t, name, item), i)
+		          for (name, items) in snippets[t]['menus'] for i, item in enumerate(items)]
+		functions.append((t, '\n'.join(consts + [''] * bool(consts) + [source[t]])))
+	return {'body': body, 'functions': functions, 'surface': key, 'surface_type': out_types[key], 'order': order,
+	        'attrs': attrs, 'named': named, 'geo': geo, 'samplers': samplers, 'uniforms': uniforms,
+	        'repeats': bool(repeats)}
 
 
 VERTEX_HEAD = '''\
@@ -754,7 +831,7 @@ def _read_at_pixel(text):
 	return re.sub(r'\bgl_FragCoord\b', 'matxFragCoord', re.sub(r'\biVert\.', 'matxV.', text))
 
 
-def _pixel(snippets, body, members, libs, used_types, surface, decls, differentiating=False):
+def _pixel(functions, body, members, surface, decls, differentiating=False):
 	moved = _read_at_pixel if differentiating else (lambda s: s)
 	lines = ['// generated by tdx-matx -- do not edit', '#include <TDColorSpace>', '',
 	         _block('in Vertex', 'iVert', members),
@@ -765,17 +842,283 @@ def _pixel(snippets, body, members, libs, used_types, surface, decls, differenti
 	lines += [PIXEL_PREAMBLE]
 	if differentiating:
 		lines += [_at_pixel(members)]
-	lines += [moved(s) for s in libs]
-	for t in used_types:
-		consts = ['const int %s = %d;' % (menu_constant(t, name, item), i)
-		          for (name, items) in snippets[t]['menus'] for i, item in enumerate(items)]
-		lines += consts + [''] * bool(consts) + [moved(snippets[t]['body'])]
+	lines += [moved(source) for (_, source) in functions]
 	lines += ['void main()', '{', PIXEL_HEAD]
 	if differentiating:
 		lines += ['\tmatxAtPixel(vec2(0.0));']
 	lines += [moved(s) for s in body]
 	lines += ['', PIXEL_TAIL.format(surface=surface) + '}']
 	return '\n'.join(lines) + '\n'
+
+
+# --------------------------------------------------------------------------
+# Path tracer target
+# --------------------------------------------------------------------------
+
+# The Vertex members a path tracer always has, so the code that fills them compiles whatever the
+# materials read: every built-in attribute but the camera index. Then matxVertex()'s value.
+TRACE_MEMBERS = {'worldSpacePos': 'position', 'objectPos': 'position', 'worldSpaceNorm': 'normal',
+                 'objectNorm': 'normal', 'color': 'vec4(1.0)'}
+
+# How the reads of TouchDesigner's raster stages are pointed at the hit, in this order.
+TRACE_READS = [(re.compile(a), b) for a, b in (
+	(r'\biVert\.cameraIndex\b', '0'),
+	(r'\biVert\.', 'matxV.'),
+	(r'\buTDMats\s*\[[^\]]*\]', 'matxTransforms'),
+	(r'\bTDFrontFacing\s*\(', 'matx_front_facing('),
+	(r'\bTDPixelColor\s*\(', 'vec4('),
+)]
+
+# What only a raster shader has. Left in a path tracer's source it would not compile.
+RASTER_ONLY = re.compile(r'\b(?:iVert|gl_Frag\w+|dFd[xy]\w*|fwidth\w*|uTD\w+|TDFrontFacing|TDPixelColor'
+                         r'|TD(?:Env)?Lighting\w*|TD_NUM_\w*LIGHTS)\b')
+
+TRACE_CLOSURE = '''\
+// What the surface is like where the ray hit. The path tracer shades it:
+//   L += throughput * emission;
+//   with probability 1 - alpha the ray goes straight on, as if nothing was there;
+//   otherwise it scatters: throughput *= weight * BSDF * cosine / pdf.
+struct MatxClosure
+{
+	vec3 color;        // base colour: the diffuse albedo, or a metal's reflectance
+	float metallic;    // 0 dielectric, 1 metal
+	float roughness;   // perceptual, as the PBR node's: GGX alpha is roughness * roughness
+	float specular;    // reflectance at normal incidence of the dielectric part, over 0.08
+	vec3 normal;       // shading normal: unit length, on the side of the surface the ray came from
+	vec3 emission;     // light the surface emits, not to be multiplied by alpha or weight
+	float weight;      // what the scattered light is multiplied by, can be above 1 (Add Shader)
+	float alpha;       // coverage
+};
+'''
+
+# {members}: the struct's; {defaults}: matxVertex()'s assignments; the others are one expression per
+# member, combining the vertices a, b, c or the hit and its steps.
+TRACE_HEAD = '''\
+// A random number in [0, 1), different at every call. The path tracer defines it: Mix Shader and
+// Add Shader pick one of their two shaders at random, in proportion to its weight.
+float matxRandom();
+
+// The geometry as the nodes read it, at a vertex or at the hit. A path tracer fills one per corner of
+// the triangle, starting from matxVertex().
+struct MatxVertex
+{{
+{members}
+}};
+
+// A vertex at `position` facing `normal` (pointing out of the geometry; 0 for the triangle's own), with
+// the same object space, white, and 0 for everything else.
+MatxVertex matxVertex(vec3 position, vec3 normal)
+{{
+	MatxVertex v;
+{defaults}
+	return v;
+}}
+
+// The transforms Camera Data, Matcap UV and Vector Transform read, as in uTDMats. Set them before
+// matxEval() when a material uses these nodes. `cam` is world to camera, `world` object to world.
+struct MatxTransforms
+{{
+	mat4 world;
+	mat4 worldInverse;
+	mat4 cam;
+	mat4 camInverse;
+	mat3 worldForNormals;
+	mat3 camForNormals;
+}};
+MatxTransforms matxTransforms = MatxTransforms(mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat3(1.0), mat3(1.0));
+
+// Where the pixel is in the image, 0-1 from the bottom left: Texture Coordinate's Window.
+vec2 matxWindow = vec2(0.0);
+
+// The hit, set by matxSetTriangle() or matxSetHit().
+MatxVertex matxHit;
+MatxVertex matxHitDx;       // the change of every member over one step along the surface ...
+MatxVertex matxHitDy;       // ... and over one step in another direction: what Bump measures slopes with
+vec3 matxGeometricNormal;   // unit length, pointing out of the geometry
+vec3 matxIncoming;          // unit vector towards where the ray came from
+bool matxFront;             // the ray hit the outer side
+
+// The hit as the nodes read it: there, or a step away while an input is evaluated again.
+MatxVertex matxV;
+
+void matxAtPixel(vec2 d)
+{{
+{moves}
+}}
+
+bool matx_front_facing(vec3 position, vec3 normal)
+{{
+	return matxFront;
+}}
+
+// Tells matxEval() what the ray hit, for any kind of geometry. `dx` and `dy` are the changes of
+// `hit` over two small perpendicular steps along the surface.
+void matxSetHit(MatxVertex hit, MatxVertex dx, MatxVertex dy, vec3 geometricNormal, vec3 rayDirection)
+{{
+	matxHit = hit;
+	matxHitDx = dx;
+	matxHitDy = dy;
+	matxGeometricNormal = geometricNormal;
+	matxIncoming = -normalize(rayDirection);
+	matxFront = dot(matxIncoming, geometricNormal) >= 0.0;
+}}
+
+// The same for the triangle a, b, c of a ray query: `barycentrics` are the weights of b and c, as
+// rayQueryGetIntersectionBarycentricsEXT() returns them. `footprint` is about the size of a pixel at
+// the hit, in world units (hit distance * the angle of a pixel): the detail Bump resolves.
+void matxSetTriangle(MatxVertex a, MatxVertex b, MatxVertex c, vec2 barycentrics, vec3 rayDirection,
+                     float footprint)
+{{
+	vec3 e1 = b.worldSpacePos - a.worldSpacePos;
+	vec3 e2 = c.worldSpacePos - a.worldSpacePos;
+	vec3 n = cross(e1, e2);
+	float area2 = max(dot(n, n), 1e-30);
+	vec3 geometricNormal = n / sqrt(area2);
+	vec3 w = vec3(1.0 - barycentrics.x - barycentrics.y, barycentrics);
+	MatxVertex hit, dx, dy;
+{hits}
+	// the vertex normals tell which side is out; without any, the winding does
+	if (dot(hit.worldSpaceNorm, geometricNormal) < 0.0)
+		geometricNormal = -geometricNormal;
+	if (dot(hit.worldSpaceNorm, hit.worldSpaceNorm) <= 0.0)
+		hit.worldSpaceNorm = geometricNormal;
+	if (dot(hit.objectNorm, hit.objectNorm) <= 0.0)
+		hit.objectNorm = hit.worldSpaceNorm;
+
+	// two perpendicular steps along the triangle, and how the weights of a, b and c change over them
+	vec3 t1 = normalize(dot(e1, e1) > 0.0 ? e1 : vec3(1.0, 0.0, 0.0)) * footprint;
+	vec3 t2 = cross(geometricNormal, t1);
+	vec3 w1 = vec3(0.0, dot(cross(t1, e2), n), dot(cross(e1, t1), n)) / area2;
+	vec3 w2 = vec3(0.0, dot(cross(t2, e2), n), dot(cross(e1, t2), n)) / area2;
+	w1.x = -w1.y - w1.z;
+	w2.x = -w2.y - w2.z;
+{steps}
+	matxSetHit(hit, dx, dy, geometricNormal, rayDirection);
+}}
+
+// One of two shaders, picked at random in proportion to their weights, standing for their sum.
+MatxClosure matx_pick(MatxClosure a, MatxClosure b)
+{{
+	float weight = a.weight + b.weight;
+	MatxClosure picked = matxRandom() * weight < a.weight ? a : b;
+	picked.weight = weight;
+	picked.emission = a.emission + b.emission;
+	picked.alpha = a.alpha + b.alpha;
+	return picked;
+}}
+'''
+
+TRACE_EVAL = '''\
+const int MATX_NUM_MATERIALS = {count};
+
+// The surface of material `material` at the hit. A number that is no material glows magenta.
+MatxClosure matxEval(int material)
+{{
+	MatxClosure s = MatxClosure(vec3(0.0), 0.0, 1.0, 0.0, matxGeometricNormal, vec3(1.0, 0.0, 1.0), 0.0, 1.0);
+	matxAtPixel(vec2(0.0));
+	switch (material)
+	{{
+{cases}
+	}}
+	s.alpha = clamp(s.alpha, 0.0, 1.0);
+	// the nodes' weight includes the coverage, which the path tracer applies by choosing to scatter
+	s.weight = s.alpha > 0.0 ? s.weight / s.alpha : 0.0;
+	return s;
+}}
+'''
+
+
+def _trace_reads(text, what):
+	"""text with its reads of the raster stages pointed at the hit."""
+	for pattern, by in TRACE_READS:
+		text = pattern.sub(by, text)
+	code = re.sub(r'//[^\n]*|/\*.*?\*/', '', text, flags=re.S)
+	m = RASTER_ONLY.search(code)
+	if m:
+		raise MatxError('%s uses %s, which a path tracer does not have: it needs an #ifdef MATX_TRACE branch'
+		                % (what, m.group(0)))
+	return text
+
+
+def trace_surface(var, type_):
+	"""The MatxClosure of the surface variable `var`: itself, or any other value as emission, opaque
+	unless it is a vec4."""
+	if type_ == CLOSURE:
+		return var
+	c = surface_color(var, type_)
+	return ('MatxClosure(vec3(0.0), 0.0, 1.0, 0.0, matxGeometricNormal, (%s).rgb, 0.0, (%s).a)' % (c, c))
+
+
+def _with_prefix(graph, prefix):
+	"""graph with every node id prefixed, so several graphs fit in one shader."""
+	def link(v):
+		return [prefix + v[0], v[1]] if is_link(v) else v
+	nodes = {}
+	for nid, node in graph['nodes'].items():
+		nodes[prefix + nid] = dict(node, inputs={k: link(v) for k, v in node.get('inputs', {}).items()})
+	return dict(graph, nodes=nodes, output=link(graph['output']))
+
+
+def generate_library(graphs, snippets, lib=None):
+	"""The materials of a path tracer, one per graph and numbered in that order, as GLSL to #include in
+	the compute shader of a GLSL POP. The path tracer defines matxRandom(), describes each hit with
+	matxSetTriangle() (or matxSetHit()) and gets the surface from matxEval(material number).
+
+	Returns dict(library=str, samplers=[[uniform, TOP path], ...], uniforms=[[uniform, op path, par name,
+	'color' | 'vector', glsl type], ...], attribs=[[geometry attribute, abstract type], ...] that the
+	materials read, members=[[geometry attribute's MatxVertex member, glsl type], ...] of those read
+	by name). A GLSL POP declares the uniforms on its Samplers, Colors and Vectors pages itself, so
+	the library does not. Each member read by name comes with a `#define MATX_HAS_<member>`."""
+	lib = lib or {}
+	functions, seen, materials = [], set(), []
+	samplers, uniforms, named, geo = [], [], {}, {}
+	for i, graph in enumerate(graphs):
+		try:
+			if graph.get('error'):
+				raise MatxError('upstream node failed: ' + graph['error'])
+			if not graph.get('output'):
+				raise MatxError('graph has no output node')
+			b = _build(_with_prefix(graph, 'm%d_' % i), snippets, lib, trace=True)
+			for (key, source) in b['functions']:
+				if key not in seen:
+					functions.append(_trace_reads(source, key))
+					seen.add(key)
+			for name, ty in b['geo'].items():
+				if geo.setdefault(name, ty) != ty:
+					raise MatxError('attribute %s is read as %s, and as %s by another material'
+					                % (name, ty, geo[name]))
+			for (ty, member, _) in b['named']:
+				named[member] = ty
+			samplers += b['samplers']
+			uniforms += b['uniforms']
+			body = _trace_reads('\n'.join(b['body']), 'the graph')
+		except MatxError as e:
+			raise MatxError('material %d: %s' % (i, e))
+		materials.append('MatxClosure matx_material_%d()\n{\n%s\n\treturn %s;\n}\n'
+		                 % (i, body, trace_surface(b['surface'], b['surface_type'])))
+
+	members = [(t, m) for (a, (t, m, _)) in ATTRIBUTES.items() if a != 'camera_index']
+	members += [(t, m) for (m, t) in named.items()]
+
+	def each(line, last=''):
+		return '\n'.join('\t' + line.format(m=m) for (_, m) in members) + last
+	head = TRACE_HEAD.format(
+		members='\n'.join('\t%s %s;' % (t, m) for (t, m) in members),
+		defaults='\n'.join('\tv.%s = %s;' % (m, TRACE_MEMBERS.get(m, '%s(0.0)' % t)) for (t, m) in members),
+		moves=each('matxV.{m} = matxHit.{m} + d.x * matxHitDx.{m} + d.y * matxHitDy.{m};'),
+		hits=each('hit.{m} = w.x * a.{m} + w.y * b.{m} + w.z * c.{m};'),
+		steps=each('dx.{m} = w1.x * a.{m} + w1.y * b.{m} + w1.z * c.{m};\n'
+		           '\tdy.{m} = w2.x * a.{m} + w2.y * b.{m} + w2.z * c.{m};'))
+	cases = ['\t\tcase %d: s = matx_material_%d(); break;' % (i, i) for i in range(len(materials))]
+	lines = ['// generated by tdx-matx -- do not edit']
+	lines += ['#define MATX_HAS_%s' % m for m in named] + ['', TRACE_CLOSURE, head]
+	lines += functions + materials
+	lines += [TRACE_EVAL.format(count=len(materials), cases='\n'.join(cases + ['\t\tdefault: break;']))]
+	return {'library': '\n'.join(lines),
+	        'samplers': [[u, path] for (_, u, path) in samplers],
+	        'uniforms': [[u, path, par, page, ty] for (ty, u, path, par, page) in uniforms],
+	        'attribs': [[name, ty] for name, ty in geo.items()],
+	        'members': [[m, ty] for m, ty in named.items()]}
 
 
 FALLBACK_VERTEX = '''\
