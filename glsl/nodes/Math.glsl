@@ -29,8 +29,13 @@ void matx_Math(int operation, float a, float b, float c, out float value)
 		case MATX_MATH_OPERATION_MULTIPLY:     value = a * b; break;
 		case MATX_MATH_OPERATION_DIVIDE:       value = b != 0.0 ? a / b : 0.0; break;
 		case MATX_MATH_OPERATION_POWER:
+			// anything to the power 0 is 1; 0 to a negative power would be infinite
+			if (b == 0.0)
+				value = 1.0;
+			else if (a == 0.0)
+				value = 0.0;
 			// a negative base only has a real power for an integer exponent
-			if (a >= 0.0)
+			else if (a > 0.0)
 				value = pow(a, b);
 			else if (b == floor(b))
 				value = pow(-a, b) * (mod(b, 2.0) == 0.0 ? 1.0 : -1.0);

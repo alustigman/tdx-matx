@@ -3,6 +3,27 @@
 All notable changes to tdx-matx are listed here, newest first. Each release on GitHub carries the
 baked library, `MATX-v<version>.tox`, and the notes of its section below.
 
+## [Unreleased]
+
+### Fixed
+
+- Materials keep their TOPs and uniforms (Sampler, Color Ramp, Triplanar, Normal Map, Time, As Uniform)
+  when a project is opened and when a material is duplicated or loaded from a `.tox`. They read black
+  and 0 before, so a Bump whose Strength came from a Value with As Uniform on looked flat.
+- Bump, and Geometry's Normal, no longer shade back faces black.
+- Bump in High quality with a Filter Width of 0 is flat instead of noise.
+- Matcap UV is no longer mirrored on back faces.
+- Color Ramp no longer blends its first and last colours together at 0 and 1, and reads the TOP at
+  full resolution instead of from a mipmap.
+- Normal Map's preview shows the normal map: the preview plane has tangents.
+- Vector Math's Reflect and Refract ignore a Vector B of 0 instead of returning NaN, and Math's Power
+  returns 0 instead of infinity for 0 to a negative power.
+
+### Changed
+
+- Geometry's Normal points to the geometry's outer side on back faces, where it used to face the
+  camera. Backfacing tells which side is seen.
+
 ## [0.1.0] - 2026-11-15
 
 First release: node-based material shaders for TouchDesigner. Build a GLSL MAT by wiring nodes

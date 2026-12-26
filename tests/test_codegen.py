@@ -439,6 +439,40 @@ class Graph(unittest.TestCase):
 		g = matx.make_node(spec2, 'nm', {}, {'x': l, 'y': r})
 		self.assertEqual(set(g['nodes']), {'n0', 'nl', 'nr', 'nm'})
 
+	def test_renumbered_graph_does_not_depend_on_the_ids(self):
+		"""Operator ids change when a project is opened or a COMP copied; the shader must not."""
+		def material(*ids):
+			tex, val, noise, bump, pbr = ('n%d' % i for i in ids)
+			return {'version': 1, 'output': [pbr, 'bsdf'], 'nodes': {
+				tex: {'type': 'Sampler', 'inputs': {}, 'samplers': {'image': '/top'}},
+				val: {'type': 'Value', 'inputs': {}, 'uniforms': {'value': ['/Value1', 'Value']}},
+				noise: {'type': 'NoiseTexture', 'inputs': {'scale': [val, 'value_out']}},
+				bump: {'type': 'Bump', 'inputs': {'height': [noise, 'fac'], 'strength': [val, 'value_out']},
+				       'menus': {'quality': 'high'}},
+				pbr: {'type': 'PBR', 'inputs': {'normal': [bump, 'result'], 'base_color': [tex, 'color'],
+				                                'emission': [0.1, 0.2, 0.3]}}}}
+		first, second = (codegen.generate(matx.renumber_graph(matx.parse_graph(matx.dump_graph(g))), SNIPS, LIB)
+		                 for g in (material(45801, 9466, 12, 7, 300), material(2, 9522, 9468, 9999, 10001)))
+		self.assertEqual(first, second)
+		self.assertEqual(len(first['samplers'] + first['uniforms']), 2)
+		self.assertNotEqual(codegen.generate(material(1, 2, 3, 4, 5), SNIPS, LIB)['uniforms'],
+		                    codegen.generate(material(6, 7, 8, 9, 10), SNIPS, LIB)['uniforms'])
+
+	def test_renumbering_keeps_the_graph_and_its_errors(self):
+		g = example()
+		r = matx.renumber_graph(g)
+		self.assertEqual(g, example())   # the input is not modified
+		self.assertEqual(sorted(n['type'] for n in r['nodes'].values()), sorted(n['type'] for n in g['nodes'].values()))
+		self.assertEqual(r['nodes'][r['output'][0]]['type'], 'PBR')
+		for bad in ({'version': 1, 'nodes': {}, 'output': None, 'error': 'x'}, matx.empty_graph()):
+			self.assertEqual(matx.renumber_graph(bad), bad)
+		g['nodes']['n_mix']['inputs']['a'] = ['n_gone', 'x']
+		with self.assertRaisesRegex(codegen.MatxError, 'missing node'):
+			codegen.generate(matx.renumber_graph(g), SNIPS, LIB)
+		g['nodes']['n_mix']['inputs']['a'] = ['n_bsdf', 'bsdf']
+		with self.assertRaisesRegex(codegen.MatxError, 'cycle'):
+			codegen.generate(matx.renumber_graph(g), SNIPS, LIB)
+
 	def test_samplers_recorded_on_node(self):
 		spec = matx.spec_from_snippet(SNIPS['Sampler'])
 		self.assertEqual(spec['samplers'], {'image': 'sampler2D'})

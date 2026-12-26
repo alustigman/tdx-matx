@@ -8,7 +8,10 @@
 // and edit its keys. Any TOP works as a lookup (a gradient image, a CHOP to TOP).
 void matx_ColorRamp(sampler2D ramp, float fac, out vec3 color, out float alpha)
 {
-	vec4 c = texture(ramp, vec2(clamp(fac, 0.0, 1.0), 0.5));
+	// Between the centres of the first and last pixels: past them a repeating sampler blends the two
+	// ends of the ramp together. Level 0, because a mipmap would blend them (and the keys) as well.
+	float inset = 0.5 / float(textureSize(ramp, 0).x);
+	vec4 c = textureLod(ramp, vec2(clamp(fac, inset, 1.0 - inset), 0.5), 0.0);
 	color = c.rgb;
 	alpha = c.a;
 }

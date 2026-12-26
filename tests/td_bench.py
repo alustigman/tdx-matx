@@ -8,6 +8,7 @@ EvaluateShader fed by the graph_json DAT. From a textport or a script:
 	H.compile_type('VoronoiTexture', menus={'feature': 'f2'}, out='color')
 	H.sheet([(label, type, kwargs), ...], 'C:/tmp/sheet.png')   # contact sheet of rendered variants (POP plane)
 	H.use_ball(True)                      # a sphere instead of the SOP plane
+	H.check_values()                      # rendered values against known answers, {} when all match
 """
 import json
 
@@ -97,6 +98,62 @@ def sheet(variants, path, cols=4, out=None):
 		rows.append(np.hstack(row))
 	cv2.imwrite(path, np.vstack(rows))
 	return problems
+
+
+def _surface(nodes, out, back=False):
+	"""RGB at the centre of the POP plane, its front or its back, shaded with the graph's output."""
+	geo = me.parent().op('geo_pop')
+	geo.par.ry = 180 if back else 0
+	try:
+		problems = set_graph({'version': 1, 'nodes': nodes, 'output': out})
+		return problems or sample(((0.5, 0.5),))['pop'][0]
+	finally:
+		geo.par.ry = 0
+
+
+def check_values(tolerance=0.01):
+	"""{check: (got, expected)} for every rendered value that is wrong: bugs that compile fine."""
+	bad = {}
+
+	def check(name, got, expected):
+		if len(got) != 3 or any(isinstance(g, str) or not abs(g - e) <= tolerance for g, e in zip(got, expected)):
+			bad[name] = (got, expected)
+
+	# a normal that changes nothing shades like no normal at all, on both sides of a surface
+	normals = {
+		'Bump low': {'n1': {'type': 'Bump', 'inputs': {'distance': 0.0}}},
+		'Bump high, distance 0': {
+			'n0': {'type': 'NoiseTexture', 'inputs': {}},
+			'n1': {'type': 'Bump', 'menus': {'quality': 'high'}, 'inputs': {'height': ['n0', 'fac'], 'distance': 0.0}}},
+		'Bump high, filter width 0': {
+			'n0': {'type': 'NoiseTexture', 'inputs': {}},
+			'n1': {'type': 'Bump', 'menus': {'quality': 'high'}, 'inputs': {'height': ['n0', 'fac'], 'filter_width': 0.0}}},
+		'Geometry': {'n1': {'type': 'Geometry', 'inputs': {}}},
+	}
+	for back in (False, True):
+		plain = _surface({'p': {'type': 'PBR', 'inputs': {}}}, ['p', 'bsdf'], back)
+		if not any(isinstance(c, float) and c > tolerance for c in plain):
+			bad['PBR %s' % back] = (plain, 'lit')
+		for name, nodes in normals.items():
+			out = 'normal' if name == 'Geometry' else 'result'
+			nodes = dict(nodes, p={'type': 'PBR', 'inputs': {'normal': ['n1', out]}})
+			check('%s, %s' % (name, 'back' if back else 'front'), _surface(nodes, ['p', 'bsdf'], back), plain)
+
+	# the ends of a ramp do not blend into each other
+	ramp = me.parent().op('ramp_test')
+	row = ramp.numpyArray()[ramp.height // 2]
+	for fac, texel in ((0.0, row[0]), (1.0, row[-1])):
+		got = _surface({'n1': {'type': 'ColorRamp', 'inputs': {'fac': fac}, 'samplers': {'ramp': ramp.path}}}, ['n1', 'color'])
+		check('ColorRamp %s' % fac, got, [min(max(float(c), 0.0), 1.0) for c in texel[:3]])
+
+	# no NaN or infinity (which render as 0 or 1): 1 when the value is below 2, as it should be
+	for name, node, out in (
+			('Vector Math reflect', {'type': 'VectorMath', 'menus': {'operation': 'reflect'}, 'inputs': {'vector_a': [1.0, 1.0, 1.0]}}, 'vector'),
+			('Vector Math refract', {'type': 'VectorMath', 'menus': {'operation': 'refract'}, 'inputs': {'vector_a': [1.0, 1.0, 1.0]}}, 'vector'),
+			('Math power 0^-1', {'type': 'Math', 'menus': {'operation': 'power'}, 'inputs': {'a': 0.0, 'b': -1.0}}, 'value')):
+		nodes = {'n0': node, 'n1': {'type': 'Math', 'menus': {'operation': 'less_than'}, 'inputs': {'a': ['n0', out], 'b': 2.0}}}
+		check(name, _surface(nodes, ['n1', 'value']), [1.0, 1.0, 1.0])
+	return bad
 
 
 def use_ball(on=True):

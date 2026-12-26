@@ -37,6 +37,7 @@ Each node has a **Preview** toggle that shows its output on a small plane, and a
 - **Menus are compiled in** (the Noise type, a Math operation): changing one recompiles the shader. Value and RGB have an **As Uniform** toggle, and Time is always a uniform, so they can be animated without recompiling.
 - **TOPs in materials**: Sampler, Triplanar and Color Ramp read a TOP. Normal Map samples a tangent-space normal map with the geometry's tangents (`T`), like the PBR MAT.
 - **Bump has two qualities.** Low (the default) measures the height's slope across each 2x2 block of pixels, which looks blocky up close. High evaluates the graph feeding Height twice more, at the neighbouring pixels, as Blender does: smooth everywhere, for three times the cost of that part of the graph.
+- **Normals between nodes point to the geometry's outer side**, on back faces too: the shading nodes turn them to the camera themselves. Feed a shader's Normal one that isn't flipped yet (Geometry's, a Bump's or a Normal Map's).
 
 ### Geometry attributes (POPs)
 
@@ -61,7 +62,7 @@ Evaluate Shader declares every attribute the graph reads on its GLSL MAT's Attri
 
 Each node COMP has an In DAT per input socket and a Script DAT plus Out DAT per output socket. The Script DAT merges the JSON of everything wired into it, adds its own entry and passes the result on. Script DATs track what they read, so changing a parameter or a wire re-cooks only the chain below it.
 
-The JSON is modelled on ComfyUI's API format: a flat dictionary of nodes keyed by a stable id (`n<op id>`), each with a `type` and `inputs`. An input is a literal or a link `[source_node_id, output_name]`, and `output` names the node plugged into Evaluate Shader (`examples/noise_pbr.json`):
+The JSON is modelled on ComfyUI's API format: a flat dictionary of nodes keyed by an id (`n<op id>`), each with a `type` and `inputs`. An input is a literal or a link `[source_node_id, output_name]`, and `output` names the node plugged into Evaluate Shader (`examples/noise_pbr.json`):
 
 ```json
 {
@@ -77,7 +78,7 @@ The JSON is modelled on ComfyUI's API format: a flat dictionary of nodes keyed b
 
 Nodes also carry `menus`, `samplers` (TOP paths), `uniforms` and `attribs` when they use them. A failing node writes an `error` into the graph instead of raising, and it propagates down to Evaluate Shader.
 
-**Evaluate Shader** walks the graph back from its Surface input, sorts it topologically (and rejects cycles), and concatenates one GLSL function per node type plus the helpers they need. The vertex shader passes on only the attributes the graph reads. Links between types convert as in Blender (a float splats to a vector, a colour to a float by luminance). Evaluate Shader then binds the TOPs, uniforms and attributes on the GLSL MAT's Samplers, Colors, Vectors and Attributes pages. Generated shaders follow the structure of TouchDesigner's own PBR MAT export, and an error produces a flat magenta shader rather than an empty one (TouchDesigner crashes on a rendered GLSL MAT with empty shaders).
+**Evaluate Shader** walks the graph back from its Surface input, sorts it topologically (and rejects cycles), renumbers the nodes (operator ids change every time a project is opened, and the generated shader and its uniform names must not), and concatenates one GLSL function per node type plus the helpers they need. The vertex shader passes on only the attributes the graph reads. Links between types convert as in Blender (a float splats to a vector, a colour to a float by luminance). Evaluate Shader then binds the TOPs, uniforms and attributes on the GLSL MAT's Samplers, Colors, Vectors and Attributes pages. Generated shaders follow the structure of TouchDesigner's own PBR MAT export, and an error produces a flat magenta shader rather than an empty one (TouchDesigner crashes on a rendered GLSL MAT with empty shaders).
 
 A shading node returns a **closure**: its lit radiance and alpha. Each shading node runs its own lighting loop, so Mix Shader and Add Shader are exact, at the cost of lighting once per shading node.
 
@@ -113,7 +114,7 @@ Press **Build** on `/matx` (Matx page) after adding a file. Build generates `sni
 
 - `python -m unittest discover -s tests` runs the pure-Python tests (no TouchDesigner needed), including one that generates every snippet through every output.
 - `python core/codegen.py examples/noise_pbr.json out` writes the shaders for a graph to `out.vert` and `out.frag`.
-- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile.
+- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile, and `check_values()` compares rendered values with known answers (both sides of a surface, ramp ends, NaN).
 
 ### Release
 
@@ -133,7 +134,7 @@ To publish a release on GitHub (this needs the [GitHub CLI](https://cli.github.c
 2. Press **Release** on `/matx`.
 3. Run `python tools/release.py --dry-run` to check everything without changing anything. Then run `python tools/release.py`: it tags `vX.Y.Z`, pushes the tag, and creates the release with `MATX-vX.Y.Z.tox` and the changelog section as its notes.
 
-The script stops if the tree is dirty, `main` isn't pushed, the tag already exists, or the tox is older than the last commit.
+The script stops if the tree is dirty, `main` isn't pushed, the version is already released, or the tox is older than the last commit.
 
 ## Repository layout
 

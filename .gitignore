@@ -23,5 +23,8 @@ opencode.json
 briefs/
 .DS_Store
 
+# TouchDesigner's cache of imported files
+/TDImportCache/
+
 # Baked release .tox (the Release pulse on /matx)
 /release/

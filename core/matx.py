@@ -58,6 +58,38 @@ def merge_graphs(graphs):
 	return merged
 
 
+def renumber_graph(graph):
+	"""The part of graph its output depends on, with the node ids replaced by n1, n2, ... in the order
+	the nodes are reached. A node's id comes from its operator id, which TouchDesigner assigns anew
+	when a project is opened and when a COMP is copied or loaded; numbered this way, the same graph
+	always generates the same shader and the same uniform names. A graph with an error or without an
+	output is returned as is."""
+	out = graph.get('output')
+	if graph.get('error') or not out or out[0] not in graph['nodes']:
+		return graph
+	ids = {}
+
+	def links(node):
+		return [(s, v) for s, v in sorted(node.get('inputs', {}).items())
+		        if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)]
+
+	def visit(nid):
+		if nid in ids or nid not in graph['nodes']:   # a missing node is reported by codegen
+			return
+		ids[nid] = 'n%d' % (len(ids) + 1)
+		for _, v in links(graph['nodes'][nid]):
+			visit(v[0])
+
+	visit(out[0])
+	nodes = {}
+	for nid, new in ids.items():
+		node = graph['nodes'][nid]
+		inputs = dict(node.get('inputs', {}))
+		inputs.update({s: [ids.get(v[0], v[0]), v[1]] for s, v in links(node)})
+		nodes[new] = dict(node, inputs=inputs)
+	return dict(graph, nodes=nodes, output=[ids[out[0]], out[1]])
+
+
 def spec_from_snippet(snip):
 	"""Node spec (see make_node) from a codegen.parse_snippet result."""
 	return {'type': snip['type'],
@@ -169,8 +201,6 @@ def build_node(scriptOp, spec, out_socket=None):
 	# read the toggle, never a uniform parameter's value: animating it must not recook the graph
 	as_uniform = bool(spec.get('uniforms')) and comp.par['Asuniform'] is not None and comp.par.Asuniform.eval()
 	for socket, type_ in spec['inputs'].items():
-		d = comp.op('in_' + socket)
-		upstream[socket] = parse_graph(d.text) if d is not None and d.text.strip() else None
 		if socket in spec['uniforms'] and (as_uniform or socket in spec.get('driven', ())):
 			uniforms[socket] = [comp.path, par_name(socket)]
 		elif type_ != 'closure':
@@ -184,6 +214,9 @@ def build_node(scriptOp, spec, out_socket=None):
 	           for name, (t, _, flavor) in spec.get('attribs', {}).items()}
 	attribs = {name: a for name, a in attribs.items() if a}
 	try:
+		for socket in spec['inputs']:
+			d = comp.op('in_' + socket)
+			upstream[socket] = parse_graph(d.text) if d is not None and d.text.strip() else None
 		g = make_node(spec, 'n%d' % comp.id, literals, upstream, out_socket, samplers, uniforms, menus,
 		              attribs)
 	except (MatxError, ValueError) as e:
