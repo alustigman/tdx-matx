@@ -160,10 +160,13 @@ class Codegen(unittest.TestCase):
 		self.assertFalse(codegen.is_color('float', 'value'))
 		self.assertEqual(codegen.generate(example(), SNIPS, LIB)['uniforms'], [])
 
-	def test_uniform_only_where_declared(self):
+	def test_any_value_can_be_a_uniform(self):
 		g = self._uniform_graph()
 		g['nodes']['n_mix']['uniforms'] = {'fac': ['/demo/Mix', 'Fac']}
 		g['nodes']['n_mix']['inputs'].pop('fac')
+		self.assertIn('uniform float uMatx_n_mix_fac;', codegen.generate(g, SNIPS, LIB)['pixel'])
+		g['nodes']['n_add'] = {'type': 'AddShader', 'inputs': {}, 'uniforms': {'shader_a': ['/demo/Add', 'A']}}
+		g['output'] = ['n_add', 'shader']
 		with self.assertRaisesRegex(codegen.MatxError, 'cannot be a uniform'):
 			codegen.generate(g, SNIPS, LIB)
 		with self.assertRaisesRegex(codegen.MatxError, '@uniform'):
@@ -427,25 +430,18 @@ class Library(unittest.TestCase):
 
 	def test_every_snippet_generates(self):
 		"""Each node type alone, through every output: nothing of the raster stages is left, and the
-		nodes that need the lit colour say so. The GLSL MAT never sees the path tracer's branches."""
-		unsupported = set()
+		GLSL MAT never sees the path tracer's branches."""
 		for t, sn in SNIPS.items():
 			for (_, out) in sn['outs']:
 				g = self._single(t, out, samplers={name: '/top' for (_, name) in sn['samplers']})
 				self.assertNotRegex(codegen.generate(g, SNIPS, LIB)['pixel'], r'MATX_TRACE|matxIncoming|matxHit')
-				try:
-					code = codegen.generate_library([g], SNIPS, LIB)['library']
-				except codegen.MatxError as e:
-					self.assertIn('no path tracer version', str(e))
-					unsupported.add(t)
-					continue
+				code = codegen.generate_library([g], SNIPS, LIB)['library']
 				code = re.sub(r'//[^\n]*', '', code)
 				self.assertNotRegex(code, codegen.RASTER_ONLY)
 				self.assertNotIn('MATX_TRACE', code)
 				self.assertNotIn('radiance', code)
 				self.assertNotIn('uniform ', code)   # a GLSL POP declares them itself
 				self.assertIn('matx_%s(' % t, code)
-		self.assertEqual(unsupported, {'ToonBSDF', 'ShaderToRGB'})
 
 	def test_materials_share_functions_not_variables(self):
 		r = codegen.generate_library([example(), example(), self._single('Value', 'value_out')], SNIPS, LIB)
@@ -496,11 +492,14 @@ class Library(unittest.TestCase):
 	def test_errors_name_the_material(self):
 		for bad, message in (({'version': 1, 'nodes': {}, 'output': None, 'error': 'boom'}, 'boom'),
 		                     ({'version': 1, 'nodes': {}, 'output': None}, 'no output'),
-		                     (self._single('ToonBSDF', 'bsdf'), 'ToonBSDF has no path tracer version')):
+		                     (self._single('Bogus', 'x'), 'no snippet for node type')):
 			with self.assertRaisesRegex(codegen.MatxError, 'material 1: .*' + message):
 				codegen.generate_library([example(), bad], SNIPS, LIB)
 
 	def test_raster_only_snippet_is_refused(self):
+		lit = codegen.parse_snippet('// @type Lit\n// @out closure s\nvoid matx_Lit(out MatxClosure s) { s.radiance = vec3(1.0); }')
+		with self.assertRaisesRegex(codegen.MatxError, 'Lit has no path tracer version'):
+			codegen.generate_library([self._single('Lit', 's')], dict(SNIPS, Lit=lit), LIB)
 		snip = codegen.parse_snippet('// @type Slope\n// @in float x = 0.0\n// @out float s\n'
 		                             'void matx_Slope(float x, out float s) { s = dFdx(x); }')
 		with self.assertRaisesRegex(codegen.MatxError, 'Slope uses dFdx'):
@@ -568,6 +567,63 @@ class Graph(unittest.TestCase):
 		g['nodes']['n_mix']['inputs']['a'] = ['n_bsdf', 'bsdf']
 		with self.assertRaisesRegex(codegen.MatxError, 'cycle'):
 			codegen.generate(matx.renumber_graph(g), SNIPS, LIB)
+
+	def _node_graph(self):
+		"""What the node COMPs send: references to parameters. Two nodes are named Noise__1."""
+		def pars(path, **names):
+			return {socket: [path, par] for socket, par in names.items()}
+		return {'version': 1, 'output': ['n3', 'bsdf'], 'nodes': {
+			'n1': {'type': 'NoiseTexture', 'inputs': {}, 'pars': pars('/a/Noise__1', vector='Vector', scale='Scale')},
+			'n2': {'type': 'NoiseTexture', 'inputs': {}, 'pars': pars('/b/Noise__1', vector='Vector', scale='Scale')},
+			'n5': {'type': 'Geometry', 'inputs': {}},
+			'n4': {'type': 'Value', 'inputs': {}, 'uniforms': pars('/a/Value1', value='Value')},
+			'n3': {'type': 'PBR', 'inputs': {'metallic': ['n1', 'fac'], 'roughness': ['n2', 'fac'], 'alpha': ['n4', 'value_out'],
+			                                 'normal': ['n5', 'normal']},
+			       'pars': pars('/a/PBR1', base_color='Basecolor')}}}
+
+	def test_edit_graph_binds_every_value(self):
+		g = self._node_graph()
+		r = matx.edit_graph(g)
+		self.assertEqual(g, self._node_graph())   # the input is not modified
+		self.assertEqual(sorted(r['nodes']), ['n5', 'n_Noise_1', 'n_Noise_1_2', 'n_PBR1', 'n_Value1'])
+		self.assertEqual(r['output'], ['n_PBR1', 'bsdf'])
+		for out in (codegen.generate(r, SNIPS, LIB), codegen.generate_library([r], SNIPS, LIB)):
+			self.assertEqual({tuple(u[1:4]) for u in out['uniforms']}, {
+				('/a/Noise__1', 'Vector', 'vector'), ('/a/Noise__1', 'Scale', 'vector'),
+				('/b/Noise__1', 'Vector', 'vector'), ('/b/Noise__1', 'Scale', 'vector'),
+				('/a/Value1', 'Value', 'vector'), ('/a/PBR1', 'Basecolor', 'color')})
+			self.assertFalse([u[0] for u in out['uniforms'] if '__' in u[0]])   # reserved in GLSL
+		# a node added to the graph leaves the other uniforms' names alone
+		bigger = dict(g, output=['n0', 'shader'], nodes=dict(g['nodes'], n0={'type': 'MixShader', 'pars': {'fac': ['/a/Mix', 'Fac']},
+		                                                                     'inputs': {'shader_a': ['n3', 'bsdf']}}))
+		before = {tuple(u) for u in codegen.generate(r, SNIPS, LIB)['uniforms']}
+		after = {tuple(u) for u in codegen.generate(matx.edit_graph(bigger), SNIPS, LIB)['uniforms']}
+		self.assertTrue(before < after)
+
+	def test_baked_graph_compiles_the_values_in(self):
+		values = {'Vector': [1.0, 2.0, 3.0], 'Scale': 7.25, 'Basecolor': [0.1, 0.2, 0.3]}
+		g = self._node_graph()
+		r = matx.baked_graph(g, lambda path, par: values[par])
+		self.assertEqual(g, self._node_graph())
+		for out in (codegen.generate(r, SNIPS, LIB), codegen.generate_library([r], SNIPS, LIB)):
+			code = out.get('pixel') or out['library']
+			self.assertIn('vec3(1.0, 2.0, 3.0), 0.0, 7.25,', code)
+			self.assertIn('vec3(0.1, 0.2, 0.3)', code)
+			self.assertEqual([u[1:3] for u in out['uniforms']], [['/a/Value1', 'Value']])   # As Uniform stays one
+
+	def test_a_graph_with_references_is_not_generated_as_is(self):
+		with self.assertRaisesRegex(codegen.MatxError, 'is in a parameter'):
+			codegen.generate(self._node_graph(), SNIPS, LIB)
+		bad = {'version': 1, 'nodes': {}, 'output': None, 'error': 'x'}
+		self.assertEqual(matx.edit_graph(bad), bad)
+		self.assertEqual(matx.baked_graph(bad, None), bad)
+
+	def test_parameters_recorded_on_node(self):
+		up = matx.make_node(matx.spec_from_snippet(SNIPS['Value']), 'n0', {}, {}, pars={'value': ['/V', 'Value']})
+		self.assertEqual(up['nodes']['n0'], {'type': 'Value', 'inputs': {}, 'pars': {'value': ['/V', 'Value']}})
+		g = matx.make_node(self.SPEC, 'n1', {}, {'a': up}, pars={'a': ['/N', 'A'], 'b': ['/N', 'B']})
+		self.assertEqual(g['nodes']['n1']['inputs'], {'a': ['n0', 'value_out']})   # a wire wins
+		self.assertEqual(g['nodes']['n1']['pars'], {'b': ['/N', 'B']})
 
 	def test_samplers_recorded_on_node(self):
 		spec = matx.spec_from_snippet(SNIPS['Sampler'])

@@ -17,7 +17,7 @@ Snippet files (glsl/nodes/*.glsl) start with a header of `// @key value` lines:
     // @attr  uv                 (vertex attribute the snippet reads, see ATTRIBUTES)
     // @requires hash            (helper file glsl/lib/hash.glsl, included once)
     // @sampler sampler2D image  (a texture per node instance, see SAMPLER_TYPES)
-    // @uniform value            (an @in the node may bind to a uniform instead of a literal)
+    // @uniform value            (an @in the node may keep as a uniform in a baked shader)
     // @uniform time = absTime.seconds   (an @in that is always a uniform, driven by an expression)
     // @menu  operation add subtract   (a constant chosen from a menu, the first item by default)
     // @attrib vec3 attribute = Tex texcoord   (a geometry attribute chosen by name, see below)
@@ -90,7 +90,8 @@ surface itself. Snippets and helpers are shared. Where they have to differ they 
 which is resolved here, so neither target's source contains the other's branch. In a path tracer:
 
 - MatxClosure describes the surface instead of its lit colour (see TRACE_CLOSURE), so every snippet
-  with a closure socket needs a MATX_TRACE branch; one without cannot be used and says so.
+  with a closure socket needs a MATX_TRACE branch; one without cannot be used and says so. One that
+  needs the lit colour asks the path tracer for it with matxDirectLight().
 - The Vertex block is still read as `iVert.<member>` and TDFrontFacing() and uTDMats still work:
   they are pointed at what the path tracer told about the hit (see TRACE_READS).
 - There are no screen derivatives: @differentiate always applies, whatever its `if`.
@@ -577,6 +578,9 @@ def _build(graph, snippets, lib, trace=False):
 			if trace and source[t] == sn['body'] and CLOSURE in [i[0] for i in sn['ins'] + sn['outs']]:
 				raise MatxError('node %s: %s has no path tracer version, it needs the lit colour' % (nid, t))
 			reads_pixel[t] = any(PIXEL_READ.search(s) for s in [source[t]] + [s for (_, s) in own])
+		if node.get('pars'):
+			raise MatxError('node %s (%s): the value of %s is in a parameter, use matx.edit_graph() or '
+			                'matx.baked_graph() first' % (nid, t, ', '.join(sorted(node['pars']))))
 		vary = reads_pixel[t] or bool(sn['attribs'])
 
 		args = []
@@ -617,7 +621,7 @@ def _build(graph, snippets, lib, trace=False):
 			v = node.get('inputs', {}).get(name, default)
 			ref = node.get('uniforms', {}).get(name)
 			if ref is not None and not is_link(v):
-				if name not in sn['uniforms']:
+				if ty == CLOSURE:
 					raise MatxError('node %s (%s): input %r cannot be a uniform' % (nid, t, name))
 				uniform = 'uMatx_' + _var(nid, name)
 				if is_color(ty, name):   # the Colors page always feeds a vec4
@@ -897,6 +901,12 @@ TRACE_HEAD = '''\
 // A random number in [0, 1), different at every call. The path tracer defines it: Mix Shader and
 // Add Shader pick one of their two shaders at random, in proportion to its weight.
 float matxRandom();
+
+// The light the surface `s` reflects towards matxIncoming from the path tracer's own lights, at the
+// hit: no emission, weight or alpha, no bounces. A white matte surface facing a light of intensity 1
+// gives 1 / pi, as with TDLightingPBR(). The path tracer defines it if a material uses Toon BSDF or
+// Shader To RGB, which cannot wait for the light to be traced: they work on the lit colour.
+vec3 matxDirectLight(MatxClosure s);
 
 // The geometry as the nodes read it, at a vertex or at the hit. A path tracer fills one per corner of
 // the triangle, starting from matxVertex().

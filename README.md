@@ -34,7 +34,9 @@ Each node has a **Preview** toggle that shows its output on a small plane, and a
 - **Textures default to the mesh UV.** A texture node's unconnected Vector reads the geometry's texture coordinates; connect a Tex Coord, Mapping, Geometry or any vector to change that.
 - **Sockets are coloured like Blender's**: grey for a float, blue-violet for a vector, yellow for a colour, green for a shader.
 - **A connected input greys out its parameter**, the way Blender hides a socket's value field, and so does a menu that leaves it unused (Noise's W outside 1D and 4D, Math's C outside Multiply Add, ...).
-- **Menus are compiled in** (the Noise type, a Math operation): changing one recompiles the shader. Value and RGB have an **As Uniform** toggle, and Time is always a uniform, so they can be animated without recompiling.
+- **Evaluate Shader has two modes.** In **Edit**, every value set on the nodes is a uniform, so a change shows on the next frame, without recompiling. In **Baked**, the values are compiled into the shader as constants, which saves the uniforms' small overhead: switch to it when the material is finished. Changing a value then recompiles, and a shader TouchDesigner has not compiled before can take a second to appear. A new Evaluate Shader starts in Edit; one made before the modes existed is set to Baked, which is how it worked.
+- **Some values stay uniforms in Baked**: those of Value, RGB and XYZ nodes with **As Uniform** on, and Time. Use them for what must still move in production.
+- **Menus are always compiled in** (the Noise type, a Math operation): changing one recompiles the shader in both modes, and so does rewiring.
 - **TOPs in materials**: Sampler, Triplanar and Color Ramp read a TOP. Normal Map samples a tangent-space normal map with the geometry's tangents (`T`), like the PBR MAT.
 - **Bump has two qualities.** Low (the default) measures the height's slope across each 2x2 block of pixels, which looks blocky up close. High evaluates the graph feeding Height twice more, at the neighbouring pixels, as Blender does: smooth everywhere, for three times the cost of that part of the graph.
 - **Normals between nodes point to the geometry's outer side**, on back faces too: the shading nodes turn them to the camera themselves. Feed a shader's Normal one that isn't flipped yet (Geometry's, a Bump's or a Normal Map's).
@@ -61,7 +63,7 @@ Evaluate Shader declares every attribute the graph reads on its GLSL MAT's Attri
 
 ## How it works
 
-Each node COMP has an In DAT per input socket and a Script DAT plus Out DAT per output socket. The Script DAT merges the JSON of everything wired into it, adds its own entry and passes the result on. Script DATs track what they read, so changing a parameter or a wire re-cooks only the chain below it.
+Each node COMP has an In DAT per input socket and a Script DAT plus Out DAT per output socket. The Script DAT merges the JSON of everything wired into it, adds its own entry and passes the result on. Script DATs track what they read, so changing a menu or a wire re-cooks only the chain below it.
 
 The JSON is modelled on ComfyUI's API format: a flat dictionary of nodes keyed by an id (`n<op id>`), each with a `type` and `inputs`. An input is a literal or a link `[source_node_id, output_name]`, and `output` names the node plugged into Evaluate Shader (`examples/noise_pbr.json`):
 
@@ -76,6 +78,8 @@ The JSON is modelled on ComfyUI's API format: a flat dictionary of nodes keyed b
   "output": ["n_bsdf", "bsdf"]
 }
 ```
+
+What the node COMPs send holds no values. An unconnected input is under `pars` instead, as the place of its parameter: `"pars": {"scale": ["/project1/Noise1", "Scale"]}`. Evaluate Shader's mode decides what becomes of it (`edit_graph()` or `baked_graph()` in `core/matx.py`), so changing a value in Edit doesn't touch the graph at all.
 
 Nodes also carry `menus`, `samplers` (TOP paths), `uniforms` and `attribs` when they use them. A failing node writes an `error` into the graph instead of raising, and it propagates down to Evaluate Shader.
 
@@ -93,6 +97,9 @@ The path tracer traces the rays, tells the library what a ray hit, and shades wh
 #include "matx_library"      // a Text DAT next to the GLSL POP
 
 float matxRandom() { ... }   // yours: a new random number in [0, 1) at every call
+
+// yours too, if a material uses Toon BSDF or Shader To RGB: the light `s` reflects from your lights
+vec3 matxDirectLight(MatxClosure s) { ... }
 
 MatxVertex corner(uint prim, uint k)      // the scene's triangles are on input 1
 {
@@ -112,7 +119,9 @@ if (matxRandom() >= s.alpha) { /* go straight on */ }
 else { /* scatter: throughput *= s.weight * BSDF * cosine / pdf */ }
 ```
 
-- Texture, colour, math and input nodes give the same values as in the GLSL MAT. Toon BSDF and Shader to RGB need the lit colour, so they are refused with an error.
+- Every node works in both renderers. Texture, colour, math and input nodes give the same values as in the GLSL MAT.
+- Edit and Baked exist here too: pass each graph through `edit_graph()` or `baked_graph()` of `core/matx.py` before `generate_library()`.
+- Toon BSDF and Shader To RGB work on the lit colour, which a path tracer doesn't have yet when it evaluates a material. They ask for it with `matxDirectLight()`, so they see direct light only, no bounces, and give their result as emission.
 - Mix Shader and Add Shader pick one of their shaders at random for each hit, so the path tracer always has a single surface to shade.
 - Bump always works as in High quality. `pixelSizeAtTheHit` (hit distance times the angle of a pixel) is the detail it resolves.
 - Attributes read by name are members of `MatxVertex` (`v.attr_Heat`), with a `#define MATX_HAS_attr_Heat` to test for.
@@ -153,7 +162,7 @@ Press **Build** on `/matx` (Matx page) after adding a file. Build generates `sni
 
 - `python -m unittest discover -s tests` runs the pure-Python tests (no TouchDesigner needed), including one that generates every snippet through every output.
 - `python core/codegen.py examples/noise_pbr.json out` writes the shaders for a graph to `out.vert` and `out.frag`.
-- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile, and `check_values()` compares rendered values with known answers (both sides of a surface, ramp ends, NaN). `compare_targets()` traces the bench's plane with the path tracer library in a GLSL POP and compares every node with what the GLSL MAT renders at the same pixels. It needs a GPU with hardware ray tracing; `all_menus=True` covers every menu item, a few node types at a time.
+- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile, and `check_values()` compares rendered values with known answers (both sides of a surface, ramp ends, NaN). `compare_targets()` compares every node with what a Baked GLSL MAT renders at the same pixels: in Edit mode, and in the path tracer library in both modes, tracing the bench's plane in a GLSL POP. It needs a GPU with hardware ray tracing; `all_menus=True` covers every menu item, a few node types at a time.
 
 ### Release
 

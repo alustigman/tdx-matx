@@ -3,12 +3,16 @@ Script DAT callbacks for the EvaluateShader COMP: the DAT named `vertex` or `pix
 stage of codegen.generate() for the graph arriving in the COMP's `in_graph` In DAT (the Surface
 input: a shading node, or any value, shaded as emission). The DAT named `samplers` outputs a
 (name, top) table of the sampler uniforms the pixel shader declares, and the DAT named `uniforms`
-a (name, op, par, page) table of the value uniforms (Value/RGB nodes with As Uniform on), and
+a (name, op, par, page) table of the value uniforms (see Mode below), and
 the DAT named `attribs` a (name, type) table of the geometry attributes the vertex shader reads
 with TDAttrib_<Name>(). The COMP's `sampler_exec`, `uniform_exec` and `attrib_exec` DAT Executes
 call apply_samplers() / apply_uniforms() / apply_attribs() when a table changes, which bind
 them on glsl_mat's Samplers, Colors, Vectors and Attributes pages. A table that cooks also binds
 them a frame later, because a DAT Execute misses the first cook of a loaded or copied COMP.
+
+The COMP's Mode parameter says what happens to the values set on the nodes: `edit` binds each of them
+as a uniform, so changing one costs nothing, `bake` compiles them in, except those of nodes with As
+Uniform on. A COMP without the parameter (made before it existed) bakes.
 
 When the graph is missing or cannot be generated (for example a sampler has no TOP) the shader DATs output codegen.fallback() instead and report why. The GLSL
 MAT must never receive empty source: TouchDesigner crashes cooking a rendered GLSL MAT whose
@@ -48,6 +52,11 @@ def onCook(scriptOp: scriptDAT) -> None:
 		try:
 			# ids that do not depend on the session, so the bindings saved on glsl_mat stay valid
 			graph = matx.renumber_graph(matx.parse_graph(src.text))
+			mode = scriptOp.parent().par['Mode']
+			if mode is not None and mode.eval() == 'edit':
+				graph = matx.edit_graph(graph)
+			else:   # reads the parameters, so this DAT recooks when one changes
+				graph = matx.baked_graph(graph, matx.read_value)
 			snippets, lib = load_library(op.Matx.op('snippets'))
 			result = codegen.generate(graph, snippets, lib)
 		except Exception as e:

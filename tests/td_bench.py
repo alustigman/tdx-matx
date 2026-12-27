@@ -9,7 +9,7 @@ EvaluateShader fed by the graph_json DAT. From a textport or a script:
 	H.sheet([(label, type, kwargs), ...], 'C:/tmp/sheet.png')   # contact sheet of rendered variants (POP plane)
 	H.use_ball(True)                      # a sphere instead of the SOP plane
 	H.check_values()                      # rendered values against known answers, {} when all match
-	H.compare_targets()                   # the path tracer library against the GLSL MAT, {} when equal
+	H.compare_targets()                   # GLSL MAT and path tracer library, in Edit and Baked mode, {} when equal
 """
 import json
 import math
@@ -172,6 +172,8 @@ def use_ball(on=True):
 TRACER = '''
 float matxRandom() { return 0.5; }
 
+vec3 matxDirectLight(MatxClosure s) { return s.color * (1.0 - s.metallic) * 0.25; }
+
 MatxVertex corner(uint prim, uint k)
 {
 	uint p = TDInputPointIndex(1, prim * 3 + k);
@@ -240,17 +242,43 @@ def _varied_graph(node_type, out, menus=None):
 		extra['k'] = {'type': 'VectorMath', 'menus': {'operation': 'snap'},
 		              'inputs': {'vector_a': ['g', 'object_position'], 'vector_b': 0.13}}
 		inputs = {'vector': ['k', 'vector']}
-	return node_graph(node_type, menus=menus, inputs=inputs, out=out, extra=extra)
+	graph = node_graph(node_type, menus=menus, inputs=inputs, out=out, extra=extra)
+	# the other values are those of the library's node, as references to its parameters
+	matx = op.Matx.op('core/matx').module
+	comp = [c for c in op.Matx.op('nodes').children if c.par['Nodetype'] is not None and c.par.Nodetype.eval() == node_type][0]
+	graph['nodes']['n1']['pars'] = {
+		name: [comp.path, matx.par_name(name)] for (ty, name, default) in snip['ins']
+		if name not in inputs and ty != cg.CLOSURE and matx.value_pars(comp, matx.par_name(name))}
+	return graph
+
+
+def _bind_library(cb, pop, library, own):
+	"""Binds the TOPs and uniforms of a generate_library() result on a GLSL POP whose first `own` vectors
+	are the tracer's."""
+	pop.seq.sampler.numBlocks = max(1, len(library['samplers']))
+	for i, (uniform, path) in enumerate(library['samplers']):
+		pop.par['sampler%dname' % i], pop.par['sampler%dtop' % i] = uniform, path
+		pop.par['sampler%dextendu' % i] = pop.par['sampler%dextendv' % i] = 'repeat'
+	for page, (seq, suffixes, _) in cb.UNIFORM_PAGES.items():
+		rows = [u for u in library['uniforms'] if u[3] == page]
+		first = own if page == 'vector' else 0
+		getattr(pop.seq, seq).numBlocks = max(1, first + len(rows))
+		for i, (uniform, path, par, _, ty) in enumerate(rows, first):
+			if page == 'vector':
+				pop.par['vec%dtype' % i] = ty
+			cb._bind_block(pop, '%s%d' % (seq, i), suffixes, uniform, op(path), par)
 
 
 def compare_targets(types=None, all_menus=False, tolerance=0.005):
-	"""{type.output [menu item]: problem} where a node's value in the path tracer library, traced in a GLSL
-	POP with hardware rays, is not the one the GLSL MAT renders at the same pixels. all_menus: every
-	item of every menu instead of the defaults."""
+	"""{type.output [menu item], target: problem} where a node's value is not the one a Baked GLSL MAT
+	renders at the same pixels: in Edit mode, and in the path tracer library in both modes, traced in a
+	GLSL POP with hardware rays. all_menus: every item of every menu instead of the defaults."""
 	import numpy as np
 	rig = me.parent()
 	core = op.Matx.op('core')
-	cg, cb = core.op('codegen').module, core.op('td_eval_callbacks').module
+	cg, cb, matx = core.op('codegen').module, core.op('td_eval_callbacks').module, core.op('matx').module
+	mode = rig.op('eval1').par.Mode
+	mode_before = mode.eval()
 	snippets, lib = cb.load_library(op.Matx.op('snippets'))
 	render, cam = rig.op('render1'), rig.op('cam1')
 	before = render.par.format.val, render.par.dither.eval()
@@ -280,7 +308,8 @@ def compare_targets(types=None, all_menus=False, tolerance=0.005):
 		pop.inputConnectors[0].connect(rays)
 		pop.inputConnectors[1].connect(tri)
 		pop.par.colpop, pop.par.asname, pop.par.outputattrs = tri, 'uScene', 'P'
-		pop.seq.vec.numBlocks = 5
+		own = 5
+		pop.seq.vec.numBlocks = own
 		for i, (name, ty, value) in enumerate((('uCamera', 'vec3', (cam.par.tx, cam.par.ty, cam.par.tz)),
 		                                       ('uResolution', 'vec2', (w, h)),
 		                                       ('uPixels', 'vec4', (x0, y0, dx, dy)), ('uSide', 'float', (side,)),
@@ -299,37 +328,43 @@ def compare_targets(types=None, all_menus=False, tolerance=0.005):
 				for (_, out) in sn['outs']:
 					name = '%s.%s%s' % (t, out, ' %s' % menus if menus else '')
 					graph = _varied_graph(t, out, menus)
-					problems = set_graph(graph)
+
+					def compare(target, got):
+						off = ~(np.abs(got - expected) <= tolerance * np.maximum(1.0, np.abs(expected))).all(axis=1)
+						if off.any():
+							i = int(np.argmax(off))
+							bad[name + ', ' + target] = ('%d of %d pixels differ' % (off.sum(), len(px)), 'expected',
+							                             expected[i].round(3).tolist(), 'got', got[i].round(3).tolist())
+					expected = None
+					for m in ('bake', 'edit'):
+						mode.val = m
+						problems = set_graph(graph)
+						if problems:
+							bad['%s, MAT %s' % (name, m)] = problems[:3]
+							break
+						image = render.numpyArray()
+						got = np.array([image[y, x, :3] for (x, y) in px])
+						if expected is None:
+							expected = got
+						else:
+							compare('MAT ' + m, got)
 					if problems:
-						bad[name] = ('MAT', problems[:3])
 						continue
-					image = render.numpyArray()
-					expected = np.array([image[y, x, :3] for (x, y) in px])
-					try:
-						r = cg.generate_library([graph], snippets, lib)
-					except cg.MatxError as e:
-						bad[name] = str(e)
-						continue
-					pop.seq.sampler.numBlocks = max(1, len(r['samplers']))
-					for i, (uniform, path) in enumerate(r['samplers']):
-						pop.par['sampler%dname' % i], pop.par['sampler%dtop' % i] = uniform, path
-						pop.par['sampler%dextendu' % i] = pop.par['sampler%dextendv' % i] = 'repeat'
-					rig.op('tmp_tracer_compute').text = r['library'] + TRACER
-					pop.cook(force=True)
-					info = rig.op('tmp_tracer_info')
-					info.cook(force=True)
-					errors = [l for l in info.text.splitlines() if 'ERROR' in l]
-					if errors or pop.errors():
-						bad[name] = ('library', errors[:3] or pop.errors())
-						continue
-					got = np.array([tuple(p) for p in pop.points('P')])
-					off = ~(np.abs(got - expected) <= tolerance * np.maximum(1.0, np.abs(expected))).all(axis=1)
-					if off.any():
-						i = int(np.argmax(off))
-						bad[name] = ('%d of %d pixels differ' % (off.sum(), len(px)), 'MAT', expected[i].round(3).tolist(),
-						             'library', got[i].round(3).tolist())
+					for m, resolved in (('bake', matx.baked_graph(graph, matx.read_value)), ('edit', matx.edit_graph(graph))):
+						r = cg.generate_library([resolved], snippets, lib)
+						_bind_library(cb, pop, r, own)
+						rig.op('tmp_tracer_compute').text = r['library'] + TRACER
+						pop.cook(force=True)
+						info = rig.op('tmp_tracer_info')
+						info.cook(force=True)
+						errors = [l for l in info.text.splitlines() if 'ERROR' in l]
+						if errors or pop.errors():
+							bad['%s, library %s' % (name, m)] = errors[:3] or pop.errors()
+							continue
+						compare('library ' + m, np.array([tuple(p) for p in pop.points('P')]))
 	finally:
 		render.par.format, render.par.dither = before
+		mode.val = mode_before
 		for o in reversed(made):
 			for d in list(o.docked):
 				d.destroy()

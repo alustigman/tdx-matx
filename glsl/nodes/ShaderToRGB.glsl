@@ -7,6 +7,12 @@
 // Ramp for toon bands, a Posterize) before being shaded again as emission.
 void matx_ShaderToRGB(MatxClosure surface, out vec3 rgbOut, out float alpha)
 {
+#ifdef MATX_TRACE
+	rgbOut = surface.emission;
+	if (surface.weight > 0.0)
+		rgbOut += surface.weight * matxDirectLight(surface);
+#else
 	rgbOut = surface.radiance;
+#endif
 	alpha = surface.alpha;
 }

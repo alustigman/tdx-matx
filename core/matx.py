@@ -11,14 +11,19 @@ and to carry one custom parameter per literal input, named after the socket with
 underscores removed and capitalised (`base_color` -> `Basecolor`; vectors use TD
 tuplets, e.g. Basecolorr/g/b), plus one TOP parameter per sampler and one Menu parameter per
 @menu (holding the item name), named the same way.
-A node whose snippet declares @uniform inputs also carries an `Asuniform` toggle: when on, those
-inputs are recorded as uniform references (COMP path, parameter name) instead of their values,
-so animating the parameter does not change the graph or recompile the shader. A driven uniform
-(`@uniform time = <expression>`) is always recorded that way.
+The graph does not hold the parameters' values but where they are: `pars` maps an input to its COMP
+path and parameter name. Whoever generates a shader chooses what becomes of them, for a GLSL MAT and
+for a path tracer alike:
+  - edit_graph() makes every one a uniform, so changing a value neither recooks the graph nor
+    recompiles the shader;
+  - baked_graph() reads the values and compiles them in, which gives the fastest shader.
+Inputs that stay uniforms in a baked shader are recorded as `uniforms` instead of `pars`: the @uniform
+inputs of a node whose `Asuniform` toggle is on, and driven ones (`@uniform time = <expression>`).
 Each @attrib has a Str parameter holding the geometry attribute's name, and a `<Name>type` Menu
 when the snippet lets the node choose the attribute's size (`typed`).
 """
 import json
+import re
 
 VERSION = 1
 
@@ -90,6 +95,51 @@ def renumber_graph(graph):
 	return dict(graph, nodes=nodes, output=[ids[out[0]], out[1]])
 
 
+def edit_graph(graph):
+	"""graph with every value held by a parameter as a uniform. Nodes with such values are renamed after
+	their COMP (n_<name>), so their uniforms keep their names when the graph around them changes: the
+	previous shader, shown until the new one has compiled, stays right."""
+	if graph.get('error'):
+		return graph
+	ids, nodes = {}, {}
+	for nid, node in graph['nodes'].items():
+		refs = dict(node.get('uniforms', {}), **node.get('pars', {}))
+		new = nid
+		if refs:
+			# no double underscore, which GLSL reserves
+			new = base = 'n_' + re.sub(r'[\W_]+', '_', sorted(refs.values())[0][0].split('/')[-1]).strip('_')
+			k = 1
+			while new in ids.values():   # same name in another network
+				k += 1
+				new = '%s_%d' % (base, k)
+			node = {key: v for key, v in node.items() if key != 'pars'}
+			node['uniforms'] = refs
+		ids[nid] = new
+		nodes[new] = node
+	return _rename_nodes(dict(graph, nodes=nodes), ids)
+
+
+def baked_graph(graph, read):
+	"""graph with the values held by parameters as literals. read(COMP path, parameter name) returns one."""
+	nodes = {}
+	for nid, node in graph['nodes'].items():
+		if node.get('pars'):
+			values = {socket: read(*ref) for socket, ref in node['pars'].items()}
+			node = {key: v for key, v in node.items() if key != 'pars'}
+			node['inputs'] = dict(node.get('inputs', {}), **values)
+		nodes[nid] = node
+	return dict(graph, nodes=nodes)
+
+
+def _rename_nodes(graph, ids):
+	"""graph, whose nodes already have their new ids, with its links following ids {old: new}."""
+	def link(v):
+		return [ids.get(v[0], v[0]), v[1]] if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) else v
+	nodes = {nid: dict(node, inputs={s: link(v) for s, v in node.get('inputs', {}).items()})
+	         for nid, node in graph['nodes'].items()}
+	return dict(graph, nodes=nodes, output=link(graph.get('output')))
+
+
 def spec_from_snippet(snip):
 	"""Node spec (see make_node) from a codegen.parse_snippet result."""
 	return {'type': snip['type'],
@@ -103,11 +153,12 @@ def spec_from_snippet(snip):
 
 
 def make_node(spec, node_id, literals, upstream, out_socket=None, samplers=None, uniforms=None,
-              menus=None, attribs=None):
+              menus=None, attribs=None, pars=None):
 	"""
 	spec:      {'type': str, 'inputs': {socket: type}, 'outputs': {socket: type},
 	            'samplers': {name: type}, 'menus': {name: [items]} (both optional)}
-	literals:  {socket: value} from the COMP's parameters
+	literals:  {socket: value} known now
+	pars:      {socket: [op path, par name]} for values held by the COMP's parameters
 	upstream:  {socket: graph} parsed graph of each connected input (absent/empty = unconnected)
 	samplers:  {name: TOP path} for the spec's samplers; unset ones are left out
 	uniforms:  {socket: [op path, par name]} for unconnected inputs bound to a uniform; they
@@ -122,7 +173,7 @@ def make_node(spec, node_id, literals, upstream, out_socket=None, samplers=None,
 	elif out_socket not in outputs:
 		raise MatxError('%s has no output %r' % (spec['type'], out_socket))
 
-	graphs, inputs, errors, node_uniforms = [], {}, [], {}
+	graphs, inputs, errors, node_uniforms, node_pars = [], {}, [], {}, {}
 	for socket in spec['inputs']:
 		g = upstream.get(socket)
 		if g is not None and g.get('error'):
@@ -135,12 +186,16 @@ def make_node(spec, node_id, literals, upstream, out_socket=None, samplers=None,
 			inputs[socket] = [src_id, src_sock]
 		elif socket in (uniforms or {}):
 			node_uniforms[socket] = list(uniforms[socket])
+		elif socket in (pars or {}):
+			node_pars[socket] = list(pars[socket])
 		elif socket in literals:
 			inputs[socket] = literals[socket]
 	merged = merge_graphs(graphs)
 	merged['nodes'][node_id] = {'type': spec['type'], 'inputs': inputs}
 	if node_uniforms:
 		merged['nodes'][node_id]['uniforms'] = node_uniforms
+	if node_pars:
+		merged['nodes'][node_id]['pars'] = node_pars
 	if spec.get('samplers'):
 		merged['nodes'][node_id]['samplers'] = {
 			name: path for name, path in (samplers or {}).items() if name in spec['samplers'] and path}
@@ -164,16 +219,20 @@ def par_name(socket):
 	return socket.replace('_', '').capitalize()
 
 
-def read_literal(comp, socket, type_):
-	"""Reads a node COMP's parameter for `socket`; None if the COMP has none (default applies)."""
-	name = par_name(socket)
-	pars = comp.pars(name + '*')
-	pars = [p for p in pars if p.name == name or p.tupletName == name]
+def value_pars(comp, name):
+	"""The Pars of a node COMP's parameter `name`, in component order; [] if it has none."""
+	pars = [p for p in comp.pars(name + '*') if p.name == name or p.tupletName == name]
+	return sorted(pars, key=lambda p: p.vecIndex)
+
+
+def read_value(path, name):
+	"""The value of a parameter a graph refers to (baked_graph's `read`): a number, or a list."""
+	comp = op(path)
+	pars = value_pars(comp, name) if comp is not None else []
 	if not pars:
-		return None
-	pars.sort(key=lambda p: p.vecIndex)
+		raise MatxError('%s has no parameter %s' % (path, name))
 	vals = [p.eval() for p in pars]
-	return vals[0] if type_ == 'float' else vals
+	return vals[0] if len(vals) == 1 else vals
 
 
 def read_attrib(comp, name, type_, flavor):
@@ -197,16 +256,14 @@ def read_top_path(comp, name):
 def build_node(scriptOp, spec, out_socket=None):
 	"""Standard onCook body for a node's Script DAT."""
 	comp = scriptOp.parent()
-	upstream, literals, uniforms = {}, {}, {}
-	# read the toggle, never a uniform parameter's value: animating it must not recook the graph
+	upstream, uniforms, pars = {}, {}, {}
+	# read the toggle, never a parameter's value: changing one must not recook the graph
 	as_uniform = bool(spec.get('uniforms')) and comp.par['Asuniform'] is not None and comp.par.Asuniform.eval()
 	for socket, type_ in spec['inputs'].items():
 		if socket in spec['uniforms'] and (as_uniform or socket in spec.get('driven', ())):
 			uniforms[socket] = [comp.path, par_name(socket)]
-		elif type_ != 'closure':
-			v = read_literal(comp, socket, type_)
-			if v is not None:
-				literals[socket] = v
+		elif type_ != 'closure' and value_pars(comp, par_name(socket)):   # without one the default applies
+			pars[socket] = [comp.path, par_name(socket)]
 	samplers = {name: read_top_path(comp, name) for name in spec.get('samplers', {})}
 	menus = {name: str(comp.par[par_name(name)].eval()) for name in spec.get('menus', {})
 	         if comp.par[par_name(name)] is not None}
@@ -217,8 +274,8 @@ def build_node(scriptOp, spec, out_socket=None):
 		for socket in spec['inputs']:
 			d = comp.op('in_' + socket)
 			upstream[socket] = parse_graph(d.text) if d is not None and d.text.strip() else None
-		g = make_node(spec, 'n%d' % comp.id, literals, upstream, out_socket, samplers, uniforms, menus,
-		              attribs)
+		g = make_node(spec, 'n%d' % comp.id, {}, upstream, out_socket, samplers, uniforms, menus, attribs,
+		              pars)
 	except (MatxError, ValueError) as e:
 		g = empty_graph()
 		g['error'] = '%s: %s' % (comp.path, e)

@@ -279,7 +279,7 @@ def ensure_node_contents(comp: COMP, snip: dict, report: list) -> COMP:
 	for (name, items) in snip['menus']:
 		label = _label(name)
 		pars = _ensure_par(comp, inputs_page, matx.par_name(name), 'Menu', report, label,
-		                   '%s of this node. A constant compiled into the shader (changing it recompiles), '
+		                   '%s of this node. Always compiled into the shader (changing it recompiles), '
 		                   'not an input socket.%s' % (label, _enable_help(snip, name)),
 		                   default=items[0], menu=(items, [_label(i) for i in items]))
 		_set_enable(pars, _enable_expr(snip, name, matx))
@@ -287,8 +287,9 @@ def ensure_node_contents(comp: COMP, snip: dict, report: list) -> COMP:
 	choosable = [n for n in snip['uniforms'] if n not in snip['driven']]
 	if choosable:
 		ordered += _ensure_par(comp, inputs_page, 'Asuniform', 'Toggle', report, 'As Uniform',
-		            'On: %s becomes a uniform on the GLSL MAT, so animating it does not recompile '
-		            'the shader. Off: the value is baked into the shader as a literal.'
+		            'On: %s stays a uniform when the Evaluate Shader is in Baked mode, so it can still be '
+		            'animated without recompiling the shader. Off: Baked compiles the value in. In Edit '
+		            'mode every value is a uniform.'
 		            % ', '.join(_label(n) for n in choosable), default=False)
 	for (ty, name, default, flavor) in snip['attribs']:
 		label = _label(name)
@@ -507,7 +508,19 @@ def ensure_evaluate_contents(comp: COMP, report: list, material_out: bool = True
 	"""Creates or updates the inside of an EvaluateShader COMP (the library one or a copy).
 
 	material_out adds an Out MAT `out1` fed by glsl_mat, so the generated material leaves the
-	COMP on a connector (wire it to a Null MAT and point Geometry COMPs at that)."""
+	COMP on a connector (wire it to a Null MAT and point Geometry COMPs at that).
+
+	A new one starts in Edit mode, and so does a preview. One made before Mode existed gets Baked,
+	which is how it worked."""
+	existed = comp.op('glsl_mat') is not None and comp.par['Mode'] is None
+	_ensure_par(comp, _page(comp, 'Matx'), 'Mode', 'Menu', report, 'Mode',
+	            'Edit: every value set on the nodes is a uniform, so changing one shows at once. Only wiring, '
+	            'menus and TOPs recompile the shader. Baked: the values are compiled into the shader, which '
+	            'renders fastest; changing one recompiles. Nodes with As Uniform on, and Time, stay '
+	            'uniforms. Switch to Baked when the material is finished.',
+	            default='edit', menu=(['edit', 'bake'], ['Edit', 'Baked']))
+	if existed and material_out and comp.parent() != op.Matx.op('nodes'):
+		comp.par.Mode = 'bake'
 	src = _ensure_io(comp, inDAT, 'in_graph', 0, 'Surface', 'shader')   # Blender's Material Output
 	vertex = _ensure_script(comp, 'vertex', EVAL_CALLBACKS)
 	pixel = _ensure_script(comp, 'pixel', EVAL_CALLBACKS)

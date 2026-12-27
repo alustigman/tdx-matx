@@ -8,7 +8,11 @@ baked library, `MATX-v<version>.tox`, and the notes of its section below.
 ### Added
 
 - `generate_library()` in `core/codegen.py` turns graphs into materials for a path tracer running in a GLSL
-  POP: the nodes describe the surface a ray hit, and the path tracer lights it. Python only for now.
+  POP: the nodes describe the surface a ray hit, and the path tracer lights it. Every node works in both
+  renderers. Python only for now.
+- Evaluate Shader has a **Mode**. **Edit** makes every value set on the nodes a uniform, so changing one no
+  longer recompiles the shader. **Baked** compiles the values in, except those of nodes with As Uniform on
+  and Time, for the fastest shader. New Evaluate Shaders start in Edit, existing ones are set to Baked.
 
 ### Fixed
 
