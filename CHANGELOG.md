@@ -13,6 +13,13 @@ baked library, `MATX-v<version>.tox`, and the notes of its section below.
 - Evaluate Shader has a **Mode**. **Edit** makes every value set on the nodes a uniform, so changing one no
   longer recompiles the shader. **Baked** compiles the values in, except those of nodes with As Uniform on
   and Time, for the fastest shader. New Evaluate Shaders start in Edit, existing ones are set to Baked.
+- **Bake** renders any node's output (a colour, a float, a vector, a normal as a normal map, a lit shader) into an
+  image laid out by a geometry's texture coordinates, and saves it as PNG or EXR.
+- **Instance Info** and **Instance Attribute**: a random value, index, location, colour and custom attributes per
+  copy of an instanced geometry.
+- **RGB Curves**, **Texture Array** (one image out of many, from a Texture 3D TOP), **Ambient Occlusion** (from a
+  depth image in a GLSL MAT, traced in a path tracer) and **Custom GLSL** (a node with its own code, whose
+  sockets follow it).
 
 ### Fixed
 

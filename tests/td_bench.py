@@ -37,13 +37,43 @@ def set_graph(graph):
 	return problems
 
 
+ARRAY_LAYERS = 4
+ARRAY_PIXEL = '''
+// layer i of the test array: red (i + 1) / 4, green u, blue v
+layout(location = 0) out vec4 fragColor;
+void main() { fragColor = TDOutputSwizzle(vec4((float(uTDCurrentDepth) + 1.0) / 4.0, vUV.st, 1.0)); }
+'''
+
+
+def test_top(sampler_type='sampler2D'):
+	"""The TOP the test graphs read through a sampler of that type; the array one is made when missing."""
+	rig = me.parent()
+	if sampler_type == 'sampler2D':
+		return rig.op('ramp_test')
+	top = rig.op('array_test')
+	if top is None:
+		top = rig.create(glslTOP, 'array_test')
+		top.nodeX, top.nodeY = -400, -800
+		for i, d in enumerate([d for d in top.docked]):
+			if d.name.endswith('_compute'):
+				d.destroy()
+			else:
+				d.nodeX, d.nodeY = top.nodeX + 150 * i, top.nodeY - d.nodeHeight - 30
+		top.par.type, top.par.depth, top.par.customdepth = 'texture2darray', 'custom', ARRAY_LAYERS
+		top.par.outputresolution, top.par.resolutionw, top.par.resolutionh = 'custom', 64, 64
+		top.par.format = 'rgba16float'
+	rig.op('array_test_pixel').text = ARRAY_PIXEL
+	top.cook(force=True)
+	return top
+
+
 def node_graph(node_type, menus=None, inputs=None, out=None, extra=None):
 	"""A graph of one node with default inputs. extra: {id: node} of other nodes to link to."""
 	cg = op.Matx.op('core/codegen').module
 	snip = cg.parse_snippet(op.Matx.op('snippets').op(node_type).text)
 	node = {'type': node_type, 'inputs': dict(inputs or {}), 'menus': dict(menus or {})}
 	if snip['samplers']:
-		node['samplers'] = {name: me.parent().op('ramp_test').path for (_, name) in snip['samplers']}
+		node['samplers'] = {name: test_top(ty).path for (ty, name) in snip['samplers']}
 	nodes = dict(extra or {})
 	nodes['n1'] = node
 	return {'version': 1, 'nodes': nodes, 'output': ['n1', out or snip['outs'][0][1]]}
@@ -148,6 +178,30 @@ def check_values(tolerance=0.01):
 		got = _surface({'n1': {'type': 'ColorRamp', 'inputs': {'fac': fac}, 'samplers': {'ramp': ramp.path}}}, ['n1', 'color'])
 		check('ColorRamp %s' % fac, got, [min(max(float(c), 0.0), 1.0) for c in texel[:3]])
 
+	# curves go through their points, are straight when these are, and never overshoot
+	points = {'black': 0.1, 'shadows': 0.1, 'midtones': 0.6, 'highlights': 0.7, 'white': 0.9}
+	for x, expected in ((0.0, 0.1), (0.125, 0.1), (0.25, 0.1), (0.5, 0.6), (0.75, 0.7), (1.0, 0.9)):
+		check('RGB Curves at %s' % x, _surface({'n1': {'type': 'RGBCurves', 'inputs': dict(points, color=x)}},
+		                                       ['n1', 'result']), [expected] * 3)
+	check('RGB Curves identity', _surface({'n1': {'type': 'RGBCurves', 'inputs': {'color': [0.13, 0.42, 0.88]}}},
+	                                      ['n1', 'result']), [0.13, 0.42, 0.88])
+
+	# the layers of a texture array: (layer, menus) -> red, which is (layer + 1) / 4
+	array = test_top('sampler2DArray').path
+	for layer, menus, red in ((0.0, {}, 0.25), (1.5, {}, 0.625), (1.6, {'interpolation': 'closest'}, 0.75),
+	                          (3.5, {}, 0.625), (5.0, {}, 0.5), (-1.0, {}, 1.0), (9.0, {'extension': 'extend'}, 1.0),
+	                          (3.5, {'extension': 'extend'}, 1.0), (-2.0, {'extension': 'extend'}, 0.25)):
+		node = {'type': 'TextureArray', 'menus': menus, 'samplers': {'image': array},
+		        'inputs': {'layer': layer, 'vector': [0.3, 0.7, 0.0]}}
+		check('Texture Array %s %s' % (layer, menus), _surface({'n1': node}, ['n1', 'color']), [red, 0.3, 0.7])
+
+	# two nodes with their own code, defining the same names, in one material
+	code = op.Matx.op('snippets').op('CustomGLSL').text
+	other = code.replace('fac = mod(cell.x + cell.y, 2.0);', 'fac = 0.25;')
+	nodes = {'n0': {'type': 'CustomGLSL', 'code': other, 'inputs': {}},
+	         'n1': {'type': 'CustomGLSL', 'code': code, 'inputs': {'vector': 0.1, 'color_a': ['n0', 'fac']}}}
+	check('Custom GLSL', _surface(nodes, ['n1', 'color']), [0.25] * 3)
+
 	# no NaN or infinity (which render as 0 or 1): 1 when the value is below 2, as it should be
 	for name, node, out in (
 			('Vector Math reflect', {'type': 'VectorMath', 'menus': {'operation': 'reflect'}, 'inputs': {'vector_a': [1.0, 1.0, 1.0]}}, 'vector'),
@@ -174,6 +228,8 @@ float matxRandom() { return 0.5; }
 
 vec3 matxDirectLight(MatxClosure s) { return s.color * (1.0 - s.metallic) * 0.25; }
 
+float matxOcclusion(vec3 position, vec3 normal, float radius) { return 0.5; }
+
 MatxVertex corner(uint prim, uint k)
 {
 	uint p = TDInputPointIndex(1, prim * 3 + k);
@@ -195,6 +251,7 @@ void main()
 	uint side = uint(uSide);
 	vec2 pixel = uPixels.xy + uPixels.zw * vec2(id % side, id / side) + 0.5;
 	matxWindow = pixel / uResolution;
+	matxInstance.location = uLocation;
 	matxTransforms.camInverse[3] = vec4(uCamera, 1.0);
 	matxTransforms.cam[3] = vec4(-uCamera, 1.0);
 	float size = 2.0 * uTan / uResolution.x;   // of a pixel at distance 1
@@ -242,6 +299,8 @@ def _varied_graph(node_type, out, menus=None):
 		extra['k'] = {'type': 'VectorMath', 'menus': {'operation': 'snap'},
 		              'inputs': {'vector_a': ['g', 'object_position'], 'vector_b': 0.13}}
 		inputs = {'vector': ['k', 'vector']}
+	if node_type == 'InstanceInfo':   # hashes the bits of its seed too
+		inputs = {'seed': 3.0}
 	graph = node_graph(node_type, menus=menus, inputs=inputs, out=out, extra=extra)
 	# the other values are those of the library's node, as references to its parameters
 	matx = op.Matx.op('core/matx').module
@@ -308,11 +367,13 @@ def compare_targets(types=None, all_menus=False, tolerance=0.005):
 		pop.inputConnectors[0].connect(rays)
 		pop.inputConnectors[1].connect(tri)
 		pop.par.colpop, pop.par.asname, pop.par.outputattrs = tri, 'uScene', 'P'
-		own = 5
+		own = 6
+		origin = rig.op('geo_pop').worldTransform * tdu.Position(0, 0, 0)
 		pop.seq.vec.numBlocks = own
 		for i, (name, ty, value) in enumerate((('uCamera', 'vec3', (cam.par.tx, cam.par.ty, cam.par.tz)),
 		                                       ('uResolution', 'vec2', (w, h)),
 		                                       ('uPixels', 'vec4', (x0, y0, dx, dy)), ('uSide', 'float', (side,)),
+		                                       ('uLocation', 'vec3', tuple(origin)),
 		                                       ('uTan', 'float', (math.tan(math.radians(cam.par.fov / 2)),)))):
 			pop.par['vec%dname' % i], pop.par['vec%dtype' % i] = name, ty
 			for c, v in zip('xyzw', value):
@@ -320,6 +381,8 @@ def compare_targets(types=None, all_menus=False, tolerance=0.005):
 		for t in types or sorted(snippets):
 			sn = snippets[t]
 			if cg.CLOSURE in [i[0] for i in sn['ins']] or (cg.CLOSURE in [o[0] for o in sn['outs']] and t != 'EmissionShader'):
+				continue
+			if sn['raster_samplers']:   # Ambient Occlusion: each target has its own way, see check_values
 				continue
 			variants = [None]
 			if all_menus and t != 'Bump':

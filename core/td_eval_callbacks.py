@@ -14,6 +14,9 @@ The COMP's Mode parameter says what happens to the values set on the nodes: `edi
 as a uniform, so changing one costs nothing, `bake` compiles them in, except those of nodes with As
 Uniform on. A COMP without the parameter (made before it existed) bakes.
 
+A COMP with a Target parameter, `color` or `normal_map` (the one inside Bake, see td_bake.py), gets
+codegen.generate_bake() instead: a material that draws the graph's output as an image.
+
 When the graph is missing or cannot be generated (for example a sampler has no TOP) the shader DATs output codegen.fallback() instead and report why. The GLSL
 MAT must never receive empty source: TouchDesigner crashes cooking a rendered GLSL MAT whose
 shader DATs are empty.
@@ -47,7 +50,7 @@ def onCook(scriptOp: scriptDAT) -> None:
 	result, problem = None, None
 	src = scriptOp.parent().op('in_graph')
 	if src is None or not src.text.strip():
-		problem = 'Connect a shader or any node output to the Surface input'
+		problem = 'Connect a shader or any node output to the input'
 	else:
 		try:
 			# ids that do not depend on the session, so the bindings saved on glsl_mat stay valid
@@ -58,7 +61,11 @@ def onCook(scriptOp: scriptDAT) -> None:
 			else:   # reads the parameters, so this DAT recooks when one changes
 				graph = matx.baked_graph(graph, matx.read_value)
 			snippets, lib = load_library(op.Matx.op('snippets'))
-			result = codegen.generate(graph, snippets, lib)
+			target = scriptOp.parent().par['Target']
+			if target is not None:
+				result = codegen.generate_bake(graph, snippets, lib, normal_map=target.eval() == 'normal_map')
+			else:
+				result = codegen.generate(graph, snippets, lib)
 		except Exception as e:
 			problem = '%s: %s' % (type(e).__name__, e)
 

@@ -155,7 +155,7 @@ def spec_from_snippet(snip):
 def make_node(spec, node_id, literals, upstream, out_socket=None, samplers=None, uniforms=None,
               menus=None, attribs=None, pars=None):
 	"""
-	spec:      {'type': str, 'inputs': {socket: type}, 'outputs': {socket: type},
+	spec:      {'code': the node's own snippet text (optional), 'type': str, 'inputs': {socket: type}, 'outputs': {socket: type},
 	            'samplers': {name: type}, 'menus': {name: [items]} (both optional)}
 	literals:  {socket: value} known now
 	pars:      {socket: [op path, par name]} for values held by the COMP's parameters
@@ -192,6 +192,8 @@ def make_node(spec, node_id, literals, upstream, out_socket=None, samplers=None,
 			inputs[socket] = literals[socket]
 	merged = merge_graphs(graphs)
 	merged['nodes'][node_id] = {'type': spec['type'], 'inputs': inputs}
+	if spec.get('code'):
+		merged['nodes'][node_id]['code'] = spec['code']
 	if node_uniforms:
 		merged['nodes'][node_id]['uniforms'] = node_uniforms
 	if node_pars:

@@ -19,16 +19,16 @@ Each node has a **Preview** toggle that shows its output on a small plane, and a
 
 ## Nodes
 
-60 nodes, most of them ports of Blender's shader nodes (same inputs, same maths), plus a few from other shader graphs (Shape, Triplanar, Twirl, Flipbook, Matcap UV, Posterize, Toon BSDF) and some that only make sense in TouchDesigner (Sampler and Color Ramp read a TOP, Time is a uniform driven by `absTime.seconds`). They are grouped in the TAB menu like Blender's Add menu:
+67 nodes, most of them ports of Blender's shader nodes (same inputs, same maths), plus a few from other shader graphs (Shape, Triplanar, Twirl, Flipbook, Matcap UV, Posterize, Toon BSDF) and some that only make sense in TouchDesigner (Sampler and Color Ramp read a TOP, Time is a uniform driven by `absTime.seconds`, Instance Info tells the copies of a geometry apart). They are grouped in the TAB menu like Blender's Add menu:
 
 | Group | Nodes |
 |---|---|
-| Input | Tex Coord, Attribute, Vertex Color, Geometry, Camera Data, Fresnel, Layer Weight, Time, Value, RGB, XYZ |
-| Texture | Noise, Voronoi, White Noise, Wave, Checker, Brick, Gradient, Magic, Shape, Sampler, Triplanar, Normal Map |
-| Color | Mix Color, Invert Color, Hue Saturation, Brightness Contrast, Gamma, Posterize |
-| Converter | Math, Vector Math, Map Range, Clamp, Mix Float, Mix Vector, Separate / Combine XYZ, Separate / Combine Color, RGB To BW, Blackbody, Color Ramp, Shader To RGB |
+| Input | Tex Coord, Attribute, Vertex Color, Geometry, Camera Data, Instance Info, Instance Attribute, Ambient Occlusion, Fresnel, Layer Weight, Time, Value, RGB, XYZ |
+| Texture | Noise, Voronoi, White Noise, Wave, Checker, Brick, Gradient, Magic, Shape, Sampler, Texture Array, Triplanar, Normal Map |
+| Color | Mix Color, RGB Curves, Invert Color, Hue Saturation, Brightness Contrast, Gamma, Posterize |
+| Converter | Math, Vector Math, Map Range, Clamp, Mix Float, Mix Vector, Separate / Combine XYZ, Separate / Combine Color, RGB To BW, Blackbody, Color Ramp, Shader To RGB, Custom GLSL |
 | Vector | Mapping, Vector Rotate, Vector Transform, Bump, Polar Coordinates, Twirl, Flipbook, Matcap UV |
-| Shader | PBR, Diffuse BSDF, Glossy BSDF, Toon BSDF, Emission Shader, Transparent BSDF, Mix Shader, Add Shader, Evaluate Shader |
+| Shader | PBR, Diffuse BSDF, Glossy BSDF, Toon BSDF, Emission Shader, Transparent BSDF, Mix Shader, Add Shader, Evaluate Shader, Bake |
 
 - **PBR is TouchDesigner's PBR MAT as a node**, the way Principled BSDF is in Blender. It uses TouchDesigner's own lighting functions, so it matches the PBR MAT. Shaders mix and add like Blender's (Mix Shader, Add Shader).
 - **Textures default to the mesh UV.** A texture node's unconnected Vector reads the geometry's texture coordinates; connect a Tex Coord, Mapping, Geometry or any vector to change that.
@@ -37,9 +37,41 @@ Each node has a **Preview** toggle that shows its output on a small plane, and a
 - **Evaluate Shader has two modes.** In **Edit**, every value set on the nodes is a uniform, so a change shows on the next frame, without recompiling. In **Baked**, the values are compiled into the shader as constants, which saves the uniforms' small overhead: switch to it when the material is finished. Changing a value then recompiles, and a shader TouchDesigner has not compiled before can take a second to appear. A new Evaluate Shader starts in Edit; one made before the modes existed is set to Baked, which is how it worked.
 - **Some values stay uniforms in Baked**: those of Value, RGB and XYZ nodes with **As Uniform** on, and Time. Use them for what must still move in production.
 - **Menus are always compiled in** (the Noise type, a Math operation): changing one recompiles the shader in both modes, and so does rewiring.
-- **TOPs in materials**: Sampler, Triplanar and Color Ramp read a TOP. Normal Map samples a tangent-space normal map with the geometry's tangents (`T`), like the PBR MAT.
+- **TOPs in materials**: Sampler, Triplanar and Color Ramp read a TOP. Texture Array reads one image out of many, from a Texture 3D TOP with Type at 2D Texture Array: a movie's frames, or a picture per instance. Normal Map samples a tangent-space normal map with the geometry's tangents (`T`), like the PBR MAT.
 - **Bump has two qualities.** Low (the default) measures the height's slope across each 2x2 block of pixels, which looks blocky up close. High evaluates the graph feeding Height twice more, at the neighbouring pixels, as Blender does: smooth everywhere, for three times the cost of that part of the graph.
 - **Normals between nodes point to the geometry's outer side**, on back faces too: the shading nodes turn them to the camera themselves. Feed a shader's Normal one that isn't flipped yet (Geometry's, a Bump's or a Normal Map's).
+
+### Instances
+
+One material can vary over every copy of an instanced geometry:
+
+- **Instance Info** gives a random value per copy (change Seed for another one), its index, where it is and its instance colour.
+- **Instance Attribute** reads the Geometry COMP's custom instance attributes (its **Instance 3** page): up to four sets of four values of your own.
+
+### Your own GLSL
+
+**Custom GLSL** is a node whose code belongs to it. **Edit Shader** opens the code, which starts as a small working example. The `// @in`, `// @out`, `// @menu` and `// @sampler` lines at the top declare the sockets and parameters: save, and the node follows. A mistake in these lines shows as an error on the node, which keeps its sockets. Helper functions can have any name, even one another node uses. For a node to use everywhere, add a snippet to the library instead (see Development).
+
+### Ambient occlusion
+
+**Ambient Occlusion** darkens corners and contacts. A GLSL MAT can't trace rays, so there it looks in a depth image of the scene:
+
+1. Add a second Render TOP with the same camera, geometry and resolution, and any other material (a Constant MAT) as its **Override Material**.
+2. Add a Depth TOP reading that Render TOP, and set it as the node's **Depth**.
+
+What the camera doesn't see doesn't darken. A path tracer traces real rays instead.
+
+### Baking to textures
+
+**Bake** turns any node's output into an image laid out by a geometry's texture coordinates. Wire in a colour, a float or a vector, straight from the node that makes it, and set the **Geometry**: no shader or Evaluate Shader is needed. For the maps of a PBR MAT, use one Bake for each: what feeds Base Color into one, what feeds Roughness into another.
+
+It renders with the Render TOP's UV Unwrap mode, updates live, and costs nothing while nothing changes.
+
+- The output is a TOP. **Save** writes it to a file, .png or .exr. The values are written as they are: in another program, load the image as raw (non-color) data.
+- **As Normal Map** turns a normal (from a Bump or a Normal Map) into a tangent-space normal map. The geometry then needs tangents (Normal POP with Tangents on, or Attribute Create SOP), as for any normal map in a PBR MAT.
+- The geometry needs texture coordinates that don't overlap. The copies of an instanced geometry land on top of one another.
+- A shader can be baked too, as its lit colour: set **Lights** for it, and for a Shader To RGB.
+- What depends on the point of view (Fresnel, Layer Weight, Camera Data) is baked as seen from straight above the surface. Ambient Occlusion gives 1.
 
 ### Geometry attributes (POPs)
 
@@ -120,6 +152,8 @@ else { /* scatter: throughput *= s.weight * BSDF * cosine / pdf */ }
 ```
 
 - Every node works in both renderers. Texture, colour, math and input nodes give the same values as in the GLSL MAT.
+- Instance Info and Instance Attribute read `matxInstance`, which holds the index, colour, location and custom attributes of the copy that was hit: set it before `matxEval()` if a material uses them.
+- Ambient Occlusion calls `float matxOcclusion(vec3 position, vec3 normal, float radius)`, which is yours to write: the share of rays around the normal that hit nothing within the radius.
 - Edit and Baked exist here too: pass each graph through `edit_graph()` or `baked_graph()` of `core/matx.py` before `generate_library()`.
 - Toon BSDF and Shader To RGB work on the lit colour, which a path tracer doesn't have yet when it evaluates a material. They ask for it with `matxDirectLight()`, so they see direct light only, no bounces, and give their result as emission.
 - Mix Shader and Add Shader pick one of their shaders at random for each hit, so the path tracer always has a single surface to shade.
@@ -192,7 +226,7 @@ tdx-matx/
   glsl/nodes/              one snippet per node type
   glsl/lib/                helpers shared through @requires (view, lighting, hash, fbm)
   core/                    shared Python: matx.py (graph JSON, node builder), codegen.py (graph -> GLSL),
-                           td_builder.py (Build), td_release.py (Release), td_*_callbacks.py (DAT callbacks)
+                           td_builder.py (Build), td_bake.py (Bake), td_release.py (Release), td_*_callbacks.py (DAT callbacks)
   tests/                   unit tests, and td_bench.py for the test bench inside TouchDesigner
   tools/release.py         publishes a GitHub release
   examples/                an example graph and its generated shaders

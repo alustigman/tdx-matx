@@ -17,6 +17,7 @@ Snippet files (glsl/nodes/*.glsl) start with a header of `// @key value` lines:
     // @attr  uv                 (vertex attribute the snippet reads, see ATTRIBUTES)
     // @requires hash            (helper file glsl/lib/hash.glsl, included once)
     // @sampler sampler2D image  (a texture per node instance, see SAMPLER_TYPES)
+    // @sampler sampler2D depth raster   (one only the GLSL MAT has, see the targets below)
     // @uniform value            (an @in the node may keep as a uniform in a baked shader)
     // @uniform time = absTime.seconds   (an @in that is always a uniform, driven by an expression)
     // @menu  operation add subtract   (a constant chosen from a menu, the first item by default)
@@ -76,10 +77,15 @@ fed by any coordinate works, and nodes that do not depend on the pixel are not r
 does not depend on the pixel, `<input>_dx` and `<input>_dy` are the input itself. Within such a
 repetition, a nested differentiated input keeps its values at this pixel.
 
-There are two targets. generate() writes the vertex and pixel shaders of a GLSL MAT.
+A node can bring its own snippet as `"code": <text>` in the graph (the Custom GLSL node). Its type
+and everything it defines get a suffix made from the text (see custom_snippet), so two such nodes
+never clash.
+
+There are three targets. generate() writes the vertex and pixel shaders of a GLSL MAT.
 generate_library() writes the materials of a path tracer: GLSL functions that tell what the surface
 is like where a ray hit, for a compute shader (a GLSL POP) that traces the rays and lights the
-surface itself. Snippets and helpers are shared. Where they have to differ they say so with
+surface itself. generate_bake() puts that same library in a GLSL MAT that draws a graph's output as an
+image, laid out by the geometry's texture coordinates. Snippets and helpers are shared. Where they have to differ they say so with
 
     #ifdef MATX_TRACE       (or #ifndef MATX_TRACE)
     ...
@@ -95,7 +101,10 @@ which is resolved here, so neither target's source contains the other's branch. 
 - The Vertex block is still read as `iVert.<member>` and TDFrontFacing() and uTDMats still work:
   they are pointed at what the path tracer told about the hit (see TRACE_READS).
 - There are no screen derivatives: @differentiate always applies, whatever its `if`.
+- A @sampler marked `raster` does not exist: the function's parameter goes in an #ifndef MATX_TRACE.
+- What an instance is comes from matxInstance.
 """
+import hashlib
 import re
 
 CLOSURE = 'closure'
@@ -103,7 +112,7 @@ TYPES = ('float', 'vec2', 'vec3', 'vec4', CLOSURE)
 GLSL_TYPE = {'float': 'float', 'vec2': 'vec2', 'vec3': 'vec3', 'vec4': 'vec4',
              CLOSURE: 'MatxClosure'}
 COMPONENTS = {'float': 1, 'vec2': 2, 'vec3': 3, 'vec4': 4}
-SAMPLER_TYPES = ('sampler2D',)
+SAMPLER_TYPES = ('sampler2D', 'sampler2DArray')
 # abstract type -> type menu value on the GLSL MAT's Attributes page
 MAT_ATTRIB_TYPE = {'float': 'float', 'vec2': 'float2', 'vec3': 'float3', 'vec4': 'float4'}
 ATTRIB_FLAVORS = ('texcoord', 'typed')
@@ -130,6 +139,9 @@ ATTRIBUTES = {
 	'uv':           ('vec3',     'uv',             'TDInstanceTexCoord(TDTexAttrib_Tex(0u))'),
 	'world_tangent': ('vec4',    'worldSpaceTangent', 'vec4(TDDeformNorm(TDAttrib_T().xyz), TDAttrib_T().w)'),
 	'camera_index': ('flat int', 'cameraIndex',    'TDCameraIndex()'),
+	'instance_index': ('flat int', 'instanceIndex', 'TDInstanceID()'),
+	# where the geometry's origin ends up for this instance, whatever the instancing order
+	'instance_location': ('flat vec3', 'instanceLocation', 'TDDeform(vec3(0.0)).xyz'),
 }
 
 # Built-in attributes that read a geometry attribute, which must then be declared on the GLSL
@@ -179,7 +191,7 @@ def _parse_default(type_, text):
 
 
 def parse_snippet(text):
-	"""Returns dict(type, samplers=[(type,name)], menus=[(name,[items])], ins=[(type,name,default)],
+	"""Returns dict(type, samplers=[(type,name)], raster_samplers=[names marked `raster`], menus=[(name,[items])], ins=[(type,name,default)],
 	outs=[(type,name)], attrs, requires, uniforms, driven={uniform: expression},
 	attribs=[(type,name,default attribute,flavor)], ranges={input: (low, high)},
 	enables={parameter: [(menu, [items], True for `if` / False for `unless`)]},
@@ -189,7 +201,7 @@ def parse_snippet(text):
 	node's UI: the shader is the same whatever is greyed out."""
 	snip = {'type': None, 'samplers': [], 'ins': [], 'outs': [], 'attrs': [], 'requires': [],
 	        'uniforms': [], 'driven': {}, 'menus': [], 'attribs': [], 'ranges': {}, 'enables': {},
-	        'kinds': {}, 'differentiate': {}, 'category': None}
+	        'kinds': {}, 'differentiate': {}, 'category': None, 'raster_samplers': []}
 	body = []
 	for line in text.splitlines():
 		m = re.match(r'\s*//\s*@(\w+)\s*(.*?)\s*$', line)
@@ -244,10 +256,12 @@ def parse_snippet(text):
 				                'texcoord being vec3): %r' % line)
 			snip['attribs'].append(m2.groups())
 		elif key == 'sampler':
-			m2 = re.match(r'(\w+)\s+(\w+)$', rest)
+			m2 = re.match(r'(\w+)\s+(\w+)(?:\s+(raster))?$', rest)
 			if not m2 or m2.group(1) not in SAMPLER_TYPES:
 				raise MatxError('bad @sampler line: %r' % line)
 			snip['samplers'].append((m2.group(1), m2.group(2)))
+			if m2.group(3):
+				snip['raster_samplers'].append(m2.group(2))
 		elif key == 'menu':
 			words = rest.split()
 			if len(words) < 2 or not re.match(r'[a-z]', words[0]) \
@@ -322,6 +336,44 @@ def parse_snippet_cached(text):
 		if len(_PARSED) > 1024:   # edited snippets leave their old texts behind
 			_PARSED.clear()
 		snip = _PARSED[text] = parse_snippet(text)
+	return snip
+
+
+# What GLSL at the top level of a snippet defines: a function, a constant, a struct or a #define.
+DEFINITION = re.compile(r'^(?:const\s+)?\w+\s+(\w+)\s*(?:\([^;{]*\)\s*\{|=)|^struct\s+(\w+)|^\s*#\s*define\s+(\w+)', re.M)
+_CUSTOM = {}   # code -> custom_snippet result
+
+
+def custom_snippet(code):
+	"""parse_snippet of a node's own code, with its type and every top-level name it defines suffixed
+	by a hash of the code, so that it cannot clash with the library or with another such node. Remembered
+	per text and shared, like parse_snippet_cached."""
+	snip = _CUSTOM.get(code)
+	if snip is not None:
+		return snip
+	snip = dict(parse_snippet(code))
+	old, tag = snip['type'], hashlib.sha1(code.encode('utf-8')).hexdigest()[:8]
+	new = '%s_%s' % (old, tag)
+	body = re.sub(r'\bmatx_%s\b' % old, 'matx_' + new, snip['body'])
+	body = re.sub(r'\bMATX_%s_(?=\w)' % old.upper(), 'MATX_%s_' % new.upper(), body)
+	flat, depth = [], 0   # the code without what is inside braces or in comments
+	for ch in re.sub(r'//[^\n]*|/\*.*?\*/', '', body, flags=re.S):
+		if ch == '{':
+			depth += 1
+			flat.append('{' if depth == 1 else '')
+		elif ch == '}':
+			depth -= 1
+			flat.append('}\n' if depth == 0 else '')
+		elif depth == 0 or ch == '\n':
+			flat.append(ch)
+	for m in DEFINITION.finditer(''.join(flat)):
+		name = m.group(1) or m.group(2) or m.group(3)
+		if name != 'matx_' + new:
+			body = re.sub(r'(?<!\.)\b%s\b' % name, '%s_%s' % (name, tag), body)
+	snip.update(type=new, body=body)
+	if len(_CUSTOM) > 256:
+		_CUSTOM.clear()
+	_CUSTOM[code] = snip
 	return snip
 
 
@@ -534,6 +586,8 @@ def _build(graph, snippets, lib, trace=False):
 		raise MatxError('output node %s (%s) has no output socket' % (root, nodes[root]['type']))
 
 	order = sort_graph(graph, root)
+	custom = {nid: custom_snippet(nodes[nid]['code']) for nid in order if nodes[nid].get('code')}
+	snippets = dict(snippets, **{sn['type']: sn for sn in custom.values()})
 	used_types = []
 	attrs = [] if trace else list(SURFACE_ATTRS)
 	libs = []        # (name, source) of the helper libraries, dependencies first
@@ -563,7 +617,7 @@ def _build(graph, snippets, lib, trace=False):
 	reads_pixel = {}   # node type -> its snippet or helpers read the Vertex block or gl_FragCoord
 	for nid in order:
 		node = nodes[nid]
-		t = node['type']
+		t = custom[nid]['type'] if nid in custom else node['type']
 		if t not in snippets:
 			raise MatxError('no snippet for node type %r (node %s)' % (t, nid))
 		sn = snippets[t]
@@ -585,6 +639,8 @@ def _build(graph, snippets, lib, trace=False):
 
 		args = []
 		for (ty, name) in sn['samplers']:
+			if trace and name in sn['raster_samplers']:
+				continue
 			path = node.get('samplers', {}).get(name)
 			if not path:
 				raise MatxError('node %s (%s): no TOP for sampler %r' % (nid, t, name))
@@ -875,7 +931,7 @@ TRACE_READS = [(re.compile(a), b) for a, b in (
 
 # What only a raster shader has. Left in a path tracer's source it would not compile.
 RASTER_ONLY = re.compile(r'\b(?:iVert|gl_Frag\w+|dFd[xy]\w*|fwidth\w*|uTD\w+|TDFrontFacing|TDPixelColor'
-                         r'|TD(?:Env)?Lighting\w*|TD_NUM_\w*LIGHTS)\b')
+                         r'|TD(?:Env)?Lighting\w*|TDInstance\w*|TD_NUM_\w*LIGHTS)\b')
 
 TRACE_CLOSURE = '''\
 // What the surface is like where the ray hit. The path tracer shades it:
@@ -908,6 +964,11 @@ float matxRandom();
 // Shader To RGB, which cannot wait for the light to be traced: they work on the lit colour.
 vec3 matxDirectLight(MatxClosure s);
 
+// How open the surroundings of `position` are on the side `normal` points to: 1 when nothing is within
+// `radius`, 0 when everything around is. The path tracer defines it if a material uses Ambient
+// Occlusion: the share of rays, spread around the normal by the cosine, that hit nothing that close.
+float matxOcclusion(vec3 position, vec3 normal, float radius);
+
 // The geometry as the nodes read it, at a vertex or at the hit. A path tracer fills one per corner of
 // the triangle, starting from matxVertex().
 struct MatxVertex
@@ -936,6 +997,17 @@ struct MatxTransforms
 	mat3 camForNormals;
 }};
 MatxTransforms matxTransforms = MatxTransforms(mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat3(1.0), mat3(1.0));
+
+// What Instance Info and Instance Attribute read: the copy of the geometry that was hit. Set it before
+// matxEval() when a material uses these nodes.
+struct MatxInstance
+{{
+	int index;
+	vec4 color;
+	vec3 location;    // where the copy's origin is, in world space
+	vec4 custom[4];   // the Geometry COMP's custom instance attributes
+}};
+MatxInstance matxInstance = MatxInstance(0, vec4(1.0), vec3(0.0), vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)));
 
 // Where the pixel is in the image, 0-1 from the bottom left: Texture Coordinate's Window.
 vec2 matxWindow = vec2(0.0);
@@ -1005,17 +1077,19 @@ void matxSetTriangle(MatxVertex a, MatxVertex b, MatxVertex c, vec2 barycentrics
 {steps}
 	matxSetHit(hit, dx, dy, geometricNormal, rayDirection);
 }}
+'''
 
+TRACE_PICK = '''\
 // One of two shaders, picked at random in proportion to their weights, standing for their sum.
 MatxClosure matx_pick(MatxClosure a, MatxClosure b)
-{{
+{
 	float weight = a.weight + b.weight;
 	MatxClosure picked = matxRandom() * weight < a.weight ? a : b;
 	picked.weight = weight;
 	picked.emission = a.emission + b.emission;
 	picked.alpha = a.alpha + b.alpha;
 	return picked;
-}}
+}
 '''
 
 TRACE_EVAL = '''\
@@ -1107,28 +1181,179 @@ def generate_library(graphs, snippets, lib=None):
 		materials.append('MatxClosure matx_material_%d()\n{\n%s\n\treturn %s;\n}\n'
 		                 % (i, body, trace_surface(b['surface'], b['surface_type'])))
 
-	members = [(t, m) for (a, (t, m, _)) in ATTRIBUTES.items() if a != 'camera_index']
-	members += [(t, m) for (m, t) in named.items()]
+	lines = ['// generated by tdx-matx -- do not edit']
+	lines += ['#define MATX_HAS_%s' % m for m in named]
+	lines += ['', TRACE_CLOSURE, _trace_head([(t, m) for (m, t) in named.items()]) + '\n' + TRACE_PICK]
+	lines += functions + materials + [_trace_eval(len(materials))]
+	return {'library': '\n'.join(lines),
+	        'samplers': [[u, path] for (_, u, path) in samplers],
+	        'uniforms': [[u, path, par, page, ty] for (ty, u, path, par, page) in uniforms],
+	        'attribs': [[name, ty] for name, ty in geo.items()],
+	        'members': [[m, ty] for m, ty in named.items()]}
+
+
+def _trace_head(named):
+	"""TRACE_HEAD for the built-in attributes and the `named` ones [(glsl type, member)]."""
+	members = [(t, m) for (t, m, _) in ATTRIBUTES.values() if not t.startswith('flat ')] + named
 
 	def each(line, last=''):
 		return '\n'.join('\t' + line.format(m=m) for (_, m) in members) + last
-	head = TRACE_HEAD.format(
+	return TRACE_HEAD.format(
 		members='\n'.join('\t%s %s;' % (t, m) for (t, m) in members),
 		defaults='\n'.join('\tv.%s = %s;' % (m, TRACE_MEMBERS.get(m, '%s(0.0)' % t)) for (t, m) in members),
 		moves=each('matxV.{m} = matxHit.{m} + d.x * matxHitDx.{m} + d.y * matxHitDy.{m};'),
 		hits=each('hit.{m} = w.x * a.{m} + w.y * b.{m} + w.z * c.{m};'),
 		steps=each('dx.{m} = w1.x * a.{m} + w1.y * b.{m} + w1.z * c.{m};\n'
 		           '\tdy.{m} = w2.x * a.{m} + w2.y * b.{m} + w2.z * c.{m};'))
-	cases = ['\t\tcase %d: s = matx_material_%d(); break;' % (i, i) for i in range(len(materials))]
-	lines = ['// generated by tdx-matx -- do not edit']
-	lines += ['#define MATX_HAS_%s' % m for m in named] + ['', TRACE_CLOSURE, head]
-	lines += functions + materials
-	lines += [TRACE_EVAL.format(count=len(materials), cases='\n'.join(cases + ['\t\tdefault: break;']))]
-	return {'library': '\n'.join(lines),
-	        'samplers': [[u, path] for (_, u, path) in samplers],
-	        'uniforms': [[u, path, par, page, ty] for (ty, u, path, par, page) in uniforms],
-	        'attribs': [[name, ty] for name, ty in geo.items()],
-	        'members': [[m, ty] for m, ty in named.items()]}
+
+
+def _trace_eval(count):
+	cases = ['\t\tcase %d: s = matx_material_%d(); break;' % (i, i) for i in range(count)]
+	return TRACE_EVAL.format(count=count, cases='\n'.join(cases + ['\t\tdefault: break;']))
+
+
+# --------------------------------------------------------------------------
+# Bake target
+# --------------------------------------------------------------------------
+
+BAKE_PICK = '''\
+// Two shaders in one: the light each reflects is added up here, as if it were emitted, so that nothing
+// is left to pick. The normal is that of the shader that counts most.
+MatxClosure matx_pick(MatxClosure a, MatxClosure b)
+{
+	vec3 light = a.emission + b.emission;
+	if (a.weight > 0.0)
+		light += a.weight * matxDirectLight(a);
+	if (b.weight > 0.0)
+		light += b.weight * matxDirectLight(b);
+	return MatxClosure(vec3(0.0), 0.0, 1.0, 0.0, a.alpha >= b.alpha ? a.normal : b.normal, light, 0.0, a.alpha + b.alpha);
+}
+'''
+
+BAKE_HOST = '''\
+// What a path tracer would define.
+float matxRandom()
+{
+	return 0.5;
+}
+
+float matxOcclusion(vec3 position, vec3 normal, float radius)
+{
+	return 1.0;   // nothing to look for the surroundings in
+}
+
+vec3 matxDirectLight(MatxClosure s)
+{
+	vec3 diffuse = s.color * (1.0 - s.metallic);
+	vec3 specular = mix(vec3(0.08 * s.specular), s.color, s.metallic);
+	float roughness = max(s.roughness, 0.0001);
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < TD_NUM_LIGHTS; i++)
+	{
+		TDPBRResult res = TDLightingPBR(i, diffuse, specular, matxV.worldSpacePos, s.normal, 1.0, vec3(0.0),
+		                                matxIncoming, roughness);
+		sum += res.diffuse + res.specular;
+	}
+	for (int i = 0; i < TD_NUM_ENV_LIGHTS; i++)
+	{
+		TDPBRResult res = TDEnvLightingPBR(i, diffuse, specular, s.normal, matxIncoming, roughness, 1.0);
+		sum += res.diffuse + res.specular;
+	}
+	return sum;
+}
+'''
+
+BAKE_MAIN = '''\
+void main()
+{{
+	TDCheckDiscard();
+	vec3 N = normalize(iVert.worldSpaceNorm);
+
+	// the hit is this texel, seen from straight above the surface
+	MatxVertex hit = matxVertex(iVert.worldSpacePos, N);
+	MatxVertex dx = hit, dy = hit;
+{hits}
+	matxSetHit(hit, dx, dy, N, -N);
+	matxTransforms = MatxTransforms(uTDMats[iVert.cameraIndex].world, uTDMats[iVert.cameraIndex].worldInverse,
+	                                uTDMats[iVert.cameraIndex].cam, uTDMats[iVert.cameraIndex].camInverse,
+	                                uTDMats[iVert.cameraIndex].worldForNormals, uTDMats[iVert.cameraIndex].camForNormals);
+	matxWindow = (gl_FragCoord.xy - uTDGeneral.viewport.xy) * uTDGeneral.viewport.zw;
+{instance}
+	MatxClosure s = matxEval(0);
+{output}
+	oFragColor[0] = TDOutputSwizzle(vec4(color, 1.0));
+	for (int i = 1; i < TD_NUM_COLOR_BUFFERS; i++)
+	{{
+		oFragColor[i] = vec4(0.0);
+	}}
+}}
+'''
+
+# a value as it is, a shader as its lit colour
+BAKE_COLOR = '''\
+	vec3 color = s.emission;
+	if (s.weight > 0.0)
+		color += s.alpha * s.weight * matxDirectLight(s);'''
+
+BAKE_NORMAL = '''\
+	// The tangent frame a normal map is read with: the T attribute, as in the PBR MAT. Without one, the
+	// direction in which u grows, which is where the next texel is.
+	vec3 T = iVert.worldSpaceTangent.xyz;
+	float handedness = iVert.worldSpaceTangent.w;
+	if (dot(T, T) <= 0.0)
+	{
+		T = dFdx(iVert.worldSpacePos);
+		T -= N * dot(N, T);
+		handedness = dot(cross(N, T), dFdy(iVert.worldSpacePos)) < 0.0 ? -1.0 : 1.0;
+	}
+	vec3 normal = %s;
+	vec3 color = vec3(0.0, 0.0, 1.0);
+	if (dot(T, T) > 0.0 && dot(normal, normal) > 0.0)
+		color = normalize(inverse(TDCreateTBNMatrix(N, normalize(T), handedness)) * normal);
+	color = color * 0.5 + 0.5;'''
+
+
+def generate_bake(graph, snippets, lib=None, normal_map=False):
+	"""A GLSL MAT for a Render TOP in UV Unwrap mode, that outputs the graph's output as a colour: a value
+	as it is, a shader as its lit colour. normal_map: the output is a normal (or a shader, for its normal),
+	written as a tangent-space normal map. It runs the path tracer's version of the nodes on every texel,
+	as seen from straight above the surface. Alpha is 1 where the geometry is. Returns the same keys as
+	generate()."""
+	b = _build(graph, snippets, lib or {}, trace=True)
+	attrs = b['attrs'] + [a for a in ('world_pos', 'world_normal', 'world_tangent', 'camera_index') if a not in b['attrs']]
+	text = '\n'.join([source for (_, source) in b['functions']] + b['body'])
+	attrs += [a for a in ('instance_index', 'instance_location') if 'matxInstance' in text and a not in attrs]
+	geo = dict(b['geo'])
+	for a in attrs:
+		if a in ATTRIBUTE_GEO:
+			name, ty = ATTRIBUTE_GEO[a]
+			if geo.setdefault(name, ty) != ty:
+				raise MatxError('attribute %s is read as %s and as %s' % (name, geo[name], ty))
+	members = [ATTRIBUTES[a] for a in ATTRIBUTES if a in attrs] + b['named']
+	functions = [_trace_reads(source, key) for (key, source) in b['functions']]
+	body = _trace_reads('\n'.join(b['body']), 'the graph')
+	material = 'MatxClosure matx_material_0()\n{\n%s\n\treturn %s;\n}\n' % (body, trace_surface(b['surface'], b['surface_type']))
+	decls = [(ty, u) for (ty, u, _) in b['samplers']] + [(ty, u) for (ty, u, _, _, _) in b['uniforms']]
+	hits = '\n'.join('\thit.{0} = iVert.{0}; dx.{0} = dFdx(iVert.{0}); dy.{0} = dFdy(iVert.{0});'.format(m)
+	                 for (t, m, _) in members if not t.startswith('flat '))
+	instance = ''
+	if 'instance_index' in attrs:
+		instance = ('\tmatxInstance = MatxInstance(iVert.instanceIndex, TDInstanceColor(iVert.instanceIndex, vec4(1.0)),\n'
+		            '\t                            iVert.instanceLocation, vec4[4](%s));\n'
+		            % ', '.join('TDInstanceCustomAttrib%d(iVert.instanceIndex)' % i for i in range(4)))
+	output = BAKE_COLOR
+	if normal_map:
+		output = BAKE_NORMAL % ('s.normal' if b['surface_type'] == CLOSURE else 's.emission')
+	lines = ['// generated by tdx-matx -- do not edit', _block('in Vertex', 'iVert', members),
+	         'layout(location = 0) out vec4 oFragColor[TD_NUM_COLOR_BUFFERS];', '']
+	lines += ['uniform %s %s;' % (ty, u) for (ty, u) in decls] + ['']
+	lines += [TRACE_CLOSURE, _trace_head([(t, m) for (t, m, _) in b['named']]), BAKE_PICK]
+	lines += functions + [BAKE_HOST, material, _trace_eval(1),
+	                      BAKE_MAIN.format(hits=hits, instance=instance, output=output)]
+	return {'vertex': _vertex(members), 'pixel': '\n'.join(lines), 'attributes': attrs, 'order': b['order'],
+	        'samplers': [[u, path] for (_, u, path) in b['samplers']],
+	        'uniforms': [[u, path, par, page] for (_, u, path, par, page) in b['uniforms']],
+	        'attribs': [[name, MAT_ATTRIB_TYPE[ty]] for name, ty in geo.items()]}
 
 
 FALLBACK_VERTEX = '''\

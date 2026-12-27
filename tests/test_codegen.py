@@ -505,6 +505,98 @@ class Library(unittest.TestCase):
 		with self.assertRaisesRegex(codegen.MatxError, 'Slope uses dFdx'):
 			codegen.generate_library([self._single('Slope', 's')], dict(SNIPS, Slope=snip), LIB)
 
+	def test_instance_data_comes_from_the_host(self):
+		r = codegen.generate_library([self._single('InstanceInfo', 'random')], SNIPS, LIB)
+		self.assertIn('matxInstance.index', r['library'])
+		self.assertNotIn('int instanceIndex;', r['library'])   # not something a triangle's corners have
+		g = codegen.generate(self._single('InstanceInfo', 'random'), SNIPS, LIB)
+		self.assertIn('oVert.instanceIndex = TDInstanceID();', g['vertex'])
+		self.assertIn('flat int instanceIndex;', g['pixel'])
+
+	def test_raster_sampler_is_not_bound_in_the_library(self):
+		node = self._single('AmbientOcclusion', 'ao', samplers={'depth': '/depth'})
+		self.assertEqual(codegen.generate(node, SNIPS, LIB)['samplers'], [['sMatx_n1_depth', '/depth']])
+		r = codegen.generate_library([self._single('AmbientOcclusion', 'ao')], SNIPS, LIB)   # no TOP needed
+		self.assertEqual(r['samplers'], [])
+		self.assertNotIn('sampler2D', re.sub(r'//[^\n]*', '', r['library']))
+
+
+class Custom(unittest.TestCase):
+	"""Nodes that bring their own code (Custom GLSL)."""
+
+	CODE = ('// @type CustomGLSL\n// @menu mode one two\n// @in float x = 0.5\n// @out float y\n'
+	        '#define SCALE 2.0\nconst float BIAS = 0.1;\nstruct Pair { float a; float b; };\n'
+	        'float helper(float v) { return v * SCALE; }\n'
+	        'void matx_CustomGLSL(int mode, float x, out float y) { Pair helped = Pair(x, BIAS); float inner = helped.a;\n'
+	        'y = mode == MATX_CUSTOMGLSL_MODE_TWO ? helper(inner) : helped.b; }\n')
+
+	def _graph(self, *codes):
+		nodes = {}
+		for i, code in enumerate(codes):
+			nodes['n%d' % i] = {'type': 'CustomGLSL', 'code': code, 'inputs': {'x': ['n%d' % (i - 1), 'y']} if i else {}}
+		return {'version': 1, 'nodes': nodes, 'output': ['n%d' % (len(codes) - 1), 'y']}
+
+	def test_two_codes_with_the_same_names(self):
+		other = self.CODE.replace('v * SCALE', 'v + SCALE')
+		for generate in (lambda g: codegen.generate(g, SNIPS, LIB)['pixel'],
+		                 lambda g: codegen.generate_library([g], SNIPS, LIB)['library'],
+		                 lambda g: codegen.generate_bake(g, SNIPS, LIB)['pixel']):
+			p = generate(self._graph(self.CODE, other))
+			self.assertEqual(len(set(re.findall(r'void (matx_CustomGLSL_\w+)\(', p))), 2)
+			for name in (r'float (helper_\w+)\(', r'#define (SCALE_\w+) ', r'const float (BIAS_\w+) =', r'struct (Pair_\w+) '):
+				self.assertEqual(len(set(re.findall(name, p))), 2, name)
+			self.assertNotRegex(p, r'\b(helper|SCALE|BIAS|Pair)\b')
+			self.assertIn('float inner = helped.a;', p)   # what is inside a function keeps its name
+
+	def test_same_code_twice_is_one_function(self):
+		p = codegen.generate(self._graph(self.CODE, self.CODE), SNIPS, LIB)['pixel']
+		self.assertEqual(len(re.findall(r'void matx_CustomGLSL_\w+\(', p)), 1)
+
+	def test_library_snippet_is_untouched(self):
+		before = SNIPS['CustomGLSL']['body']
+		codegen.generate(self._graph(self.CODE), SNIPS, LIB)
+		self.assertEqual(SNIPS['CustomGLSL']['body'], before)
+
+	def test_bad_header_is_an_error(self):
+		with self.assertRaises(codegen.MatxError):
+			codegen.generate(self._graph('// @type CustomGLSL\n// @in flot x\n'), SNIPS, LIB)
+
+	def test_node_code_travels_with_the_graph(self):
+		for resolve in (lambda g: matx.edit_graph(g), lambda g: matx.baked_graph(g, lambda *a: 0.0)):
+			g = resolve(self._graph(self.CODE))
+			self.assertEqual([n['code'] for n in g['nodes'].values()], [self.CODE])
+
+
+class Bake(unittest.TestCase):
+	"""generate_bake(): any node output as an image."""
+
+	def test_every_snippet_generates(self):
+		for t, sn in SNIPS.items():
+			for (_, out) in sn['outs']:
+				g = {'version': 1, 'output': ['n1', out], 'nodes': {
+					'n1': {'type': t, 'inputs': {}, 'samplers': {name: '/top' for (_, name) in sn['samplers']}}}}
+				r = codegen.generate_bake(g, SNIPS, LIB, normal_map=out in ('result', 'normal'))
+				p = re.sub(r'//[^\n]*', '', r['pixel'])
+				self.assertNotIn('MATX_TRACE', p)
+				self.assertNotIn('radiance', p)
+				self.assertIn('matx_%s(' % t, p)
+				for member in set(re.findall(r'\biVert\.(\w+)', p)):   # everything read is passed down
+					self.assertIn('oVert.%s =' % member, r['vertex'], t)
+				for uniform, _ in r['samplers']:
+					self.assertRegex(p, r'uniform sampler2D(Array)? %s;' % uniform)
+
+	def test_normal_map(self):
+		def main(node_type, out, **kw):
+			g = {'version': 1, 'nodes': {'n1': {'type': node_type, 'inputs': {}}}, 'output': ['n1', out]}
+			p = codegen.generate_bake(g, SNIPS, LIB, **kw)['pixel']
+			return p[p.index('void main()'):]
+		self.assertNotIn('TDCreateTBNMatrix', main('Bump', 'result'))
+		self.assertIn('vec3 normal = s.emission;', main('Bump', 'result', normal_map=True))
+		self.assertIn('vec3 normal = s.normal;', main('PBR', 'bsdf', normal_map=True))
+
+	def test_nothing_is_random(self):
+		self.assertNotIn('matxRandom() *', codegen.generate_bake(example(), SNIPS, LIB)['pixel'])
+
 
 class Graph(unittest.TestCase):
 	SPEC = {'type': 'MixColor', 'inputs': {'fac': 'float', 'a': 'vec3', 'b': 'vec3'},
