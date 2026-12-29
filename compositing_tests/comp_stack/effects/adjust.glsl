@@ -45,8 +45,10 @@
 		float a = y[i], b = y[i + 1], d = y[i + 2], e = y[i + 3];
 		float m0 = (d - a) * 0.5, m1 = (e - b) * 0.5;
 		float t2 = t * t, t3 = t2 * t;
-		v[k] = (2.0 * t3 - 3.0 * t2 + 1.0) * b + (t3 - 2.0 * t2 + t) * m0
-		     + (3.0 * t2 - 2.0 * t3) * d + (t3 - t2) * m1 + max(v[k] - 1.0, 0.0);
+		// Between two points far apart the curve would swing past black and white.
+		float curve = (2.0 * t3 - 3.0 * t2 + 1.0) * b + (t3 - 2.0 * t2 + t) * m0
+		            + (3.0 * t2 - 2.0 * t3) * d + (t3 - t2) * m1;
+		v[k] = clamp(curve, 0.0, 1.0) + max(v[k] - 1.0, 0.0);
 	}
 	return vec4(v, c.a);
 
@@ -166,12 +168,13 @@
 	return vec4(min(floor(max(c.rgb, 0.0) * n), n - 1.0) / (n - 1.0), c.a);
 
 //@effect threshold "Threshold" color
-//@help Black below the level, white above.
+//@help White from the level up, black below it.
 //@editor histogram Level
 //@par Level float 0.5 0..1 "Level" Where black turns into white.
 //@par Softness float 0 [0..1] "Softness" Width of the transition.
-	float w = max(Softness * 0.5, 1e-4);
-	return vec4(vec3(smoothstep(Level - w, Level + w, luma(c.rgb))), c.a);
+	float l = luma(c.rgb), w = Softness * 0.5;
+	// A value right on the level counts as above it, also after rounding.
+	return vec4(vec3(w < 1e-4 ? step(Level - 1e-4, l) : smoothstep(Level - w, Level + w, l)), c.a);
 
 //@effect tone_map "Tone Map" color
 //@help Brings values above 1 back into range. Expects linear light, gives linear light.

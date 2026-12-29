@@ -17,6 +17,8 @@ CHANNELS = (('luminance', 'Luminance'), ('alpha', 'Alpha'), ('red', 'Red'), ('gr
 STYLES = {'float': 'Float', 'int': 'Int', 'toggle': 'Toggle', 'menu': 'Menu', 'layer': 'Menu',
           'color': 'RGB', 'xy': 'XY', 'xyz': 'XYZ'}
 SUFFIXES = {'color': 'rgb', 'xy': 'xy', 'xyz': 'xyz'}
+# What TouchDesigner calls the style of a parameter with several values, and how many it has
+GROUPS = {'RGB': ('RGBA', 3), 'XY': ('XYZW', 2), 'XYZ': ('XYZW', 3)}
 # Changing one of these needs new shaders or wires, the others are uniforms.
 STRUCTURAL = 'Enable Layer Masksource'
 
@@ -90,19 +92,26 @@ class CompStackExt:
 		self.Rebuild()
 
 	def GetStack(self) -> list:
-		"""The stack as plain data that json can write: [{'type': ..., <parameter>: value}]."""
+		"""The stack as plain data that json can write: [{'type': ..., <parameter>: value}]. A value is
+		a number, a menu name, the path of a TOP, '=<expression>' or {'bind': <expression>}. An export
+		is made by the CHOP it comes from, only the value it has now is kept."""
 		data = []
 		for comp in self.effectComps():
 			entry = {'type': comp.par.Fxtype.eval()}
 			for p in comp.customPars:
-				if p.page.name == 'Info' or p.isDefault:
+				if p.page.name == 'Info':
 					continue
-				if p.mode == ParMode.EXPRESSION:
+				if p.mode == ParMode.BIND:
+					entry[p.name] = {'bind': p.bindExpr}
+				elif p.mode == ParMode.EXPORT:
+					entry[p.name] = self._plain(comp, p.eval())
+				elif p.isDefault:
+					continue
+				elif p.mode == ParMode.EXPRESSION:
 					entry[p.name] = '=' + p.expr
 				else:
-					value = p.eval()
-					entry[p.name] = value.path if isinstance(value, OP) else \
-						value if isinstance(value, (bool, int, float)) else str(p.val)
+					# A TOP that is missing right now still has its path in val.
+					entry[p.name] = self._plain(comp, p.eval() if p.eval() is not None else p.val)
 			data.append(entry)
 		return data
 
@@ -247,9 +256,11 @@ class CompStackExt:
 					q.min, q.max = p.low, p.high
 					q.clampMin, q.clampMax = p.clampLow, p.clampHigh
 				if p.expr:
+					q.defaultExpr, q.defaultMode = p.expr, ParMode.EXPRESSION
 					if new:
 						q.expr = p.expr
 					continue
+				q.defaultMode = ParMode.CONSTANT
 				q.default = p.default[i] if isinstance(p.default, tuple) else \
 					pars[0].menuNames[p.default] if p.type == 'menu' else p.default
 				if new:
@@ -326,10 +337,17 @@ class CompStackExt:
 			par = comp.par[name]
 			if par is None:
 				raise ValueError('%s has no parameter %s' % (comp.name, name))
-			if isinstance(value, str) and value.startswith('='):
+			if isinstance(value, dict):
+				par.bindExpr = value['bind']
+			elif isinstance(value, str) and value.startswith('='):
 				par.expr = value[1:]
 			else:
 				par.val = value
+
+	def _plain(self, comp: COMP, value: Any) -> Any:
+		if isinstance(value, OP):
+			return comp.relativePath(value)
+		return value if isinstance(value, (bool, int, float)) else str(value)
 
 	def _instances(self, before: Optional[COMP] = None) -> list:
 		"""The enabled effects for the compiler, all of them or those applied before one."""
@@ -365,9 +383,14 @@ class CompStackExt:
 		return comp.appendCustomPage(name)
 
 	def _ensurePar(self, comp: COMP, page: Any, name: str, style: str, label: str, text: str) -> bool:
-		"""True when the parameter is new."""
+		"""True when the parameter is new. One that became another type in the library is refused,
+		replacing it would lose its value."""
 		pars = [q for q in comp.customPars if q.tupletName == name]
 		new = not pars
+		if pars and (pars[0].style, len(pars)) != GROUPS.get(style, (style, 1)):
+			raise self.ownerComp.op('fx_compiler').module.LibraryError(
+				'%s: %s has another type in the library now. Delete the effect and add it again.'
+				% (comp.name, name))
 		if new:
 			getattr(page, 'append' + style)(name)
 			pars = [q for q in comp.customPars if q.tupletName == name]

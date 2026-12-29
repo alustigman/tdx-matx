@@ -1,30 +1,29 @@
-"""The place under the preview for effects that need more than sliders.
+"""The place under the image for effects that need more than sliders.
 
-An effect asks for an editor with //@editor in its definition. The GLSL in `editors` draws it from
-the effect's parameters, and the class of the same name here finds the handle under the mouse and
+An effect asks for an editor with //@editor in its definition. The GLSL in `editors` draws its graph
+from the effect's parameters, and the class of the same name here finds the handle under the mouse and
 turns its movement into parameter values. The parameters are the only state, so the editor, the
-sliders and animation always agree. The Text COMPs `label1` to `label5` read the values from here.
+settings and animation always agree. The viewer panel calls draw(), which adds the title and the
+values to the graph with the Painter of the panel.
 """
 import colorsys
+import json
 import math
-import time
 from typing import Any, NamedTuple, Optional
 
-PAD, HEAD = 20, 36      # as in editors/shared
-DOUBLE_CLICK = 0.35     # seconds
+PAD, BAR = 20, 30       # PAD as in editors/shared, BAR is the height of the title
+GRIP = 9                # so close to its middle a handle is taken without jumping to the mouse
 BLANK = 'layout(location = 0) out vec4 fragColor;\nvoid main() { fragColor = vec4(0.0); }\n'
 HINT = 'Double-click a handle to reset it'
-LABELS = 5              # Text COMPs there are
-DIM, INK = 0.68, 0.0    # greys of the text next to a graph and on a colour
 
 
 class Readout(NamedTuple):
-	"""A text of an editor. `text` is a handle, whose value it shows, or a text in quotes."""
-	text: str
-	x: float            # 0 at the left end of the graph, 1 at the right end
-	y: float            # bottom of its line in pixels, negative from the top
-	lines: int = 1
-	grey: float = DIM
+	"""A name and a value next to a handle. x is in pixels, y in pixels from the bottom."""
+	name: str
+	value: str
+	x: float
+	y: float
+	align: str = 'center'
 
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -32,7 +31,7 @@ def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
 
 
 class Editor:
-	"""x and y are in pixels from the bottom left corner."""
+	"""x and y are in pixels from the bottom left corner of the graph."""
 	HANDLES = ()        # in the order of their numbers in the GLSL
 
 	def __init__(self, comp: COMP, effect: Any, width: float = 1.0, height: float = 1.0) -> None:
@@ -45,16 +44,17 @@ class Editor:
 	def readouts(self) -> list:
 		return []
 
-	def describe(self, handle: str) -> str:
-		"""The name and value of a handle, named like its slider."""
-		par = self.pars(handle)[0]
-		return '%s  %.2f' % (par.label, par.eval())
+	def extras(self, ui: Any, p: Any, x: float, y: float) -> None:
+		"""Draws what else the editor has, `x` and `y` is the top left corner of its title."""
 
 	def get(self, name: str) -> float:
 		return self.comp.par[name].eval()
 
 	def value(self, x: float) -> float:
 		return clamp((x - PAD) / (self.width - 2 * PAD))
+
+	def at(self, value: float) -> float:
+		return PAD + value * (self.width - 2 * PAD)
 
 	def nearest(self, x: float, names: Any, places: Any) -> str:
 		"""Of handles in the same place, the one that can move towards x."""
@@ -67,11 +67,15 @@ class Editor:
 		return [self.comp.par[handle]]
 
 	def locked(self, handle: str) -> bool:
-		"""Moving the handle would erase an expression or fight an export."""
-		return any(p.mode in (ParMode.EXPRESSION, ParMode.EXPORT) for p in self.pars(handle))
+		"""Moving the handle would erase an expression or fight an export or binding."""
+		return any(p.mode != ParMode.CONSTANT or p.readOnly for p in self.pars(handle))
 
 	def pick(self, x: float, y: float) -> Optional[str]:
 		raise NotImplementedError
+
+	def grip(self, handle: str, x: float, y: float) -> tuple:
+		"""Where the handle is, for a mouse at x, y. No y when only its x matters."""
+		return self.at(self.get(handle)), None
 
 	def drag(self, handle: str, x: float, y: float) -> dict:
 		"""{parameter: value}"""
@@ -81,16 +85,23 @@ class Editor:
 class LevelsEditor(Editor):
 	HANDLES = ('Inblack', 'Gamma', 'Inwhite', 'Outblack', 'Outwhite')
 
+	def _middle(self) -> float:
+		black, white = self.get('Inblack'), self.get('Inwhite')
+		return black + (white - black) * 0.5 ** self.get('Gamma')
+
 	def readouts(self) -> list:
-		return [Readout('Inblack', 0, 58), Readout('Gamma', 0.5, 58), Readout('Inwhite', 1, 58),
-		        Readout('Outblack', 0, 6), Readout('Outwhite', 1, 6)]
+		out = [Readout(name, '%.2f' % self.get(par), self.at(at), 57) for name, par, at in (
+			('Black', 'Inblack', self.get('Inblack')), ('Midtones', 'Gamma', self._middle()), ('White', 'Inwhite', self.get('Inwhite')))]
+		return out + [Readout('Output black', '%.2f' % self.get('Outblack'), self.at(self.get('Outblack')), 9),
+		              Readout('Output white', '%.2f' % self.get('Outwhite'), self.at(self.get('Outwhite')), 9)]
 
 	def pick(self, x: float, y: float) -> Optional[str]:
-		if y < 56:
+		if y < 46:
 			return self.nearest(x, ['Outblack', 'Outwhite'], [self.get('Outblack'), self.get('Outwhite')])
-		black, white = self.get('Inblack'), self.get('Inwhite')
-		middle = black + (white - black) * 0.5 ** self.get('Gamma')
-		return self.nearest(x, ['Inblack', 'Gamma', 'Inwhite'], [black, middle, white])
+		return self.nearest(x, ['Inblack', 'Gamma', 'Inwhite'], [self.get('Inblack'), self._middle(), self.get('Inwhite')])
+
+	def grip(self, handle: str, x: float, y: float) -> tuple:
+		return self.at(self._middle() if handle == 'Gamma' else self.get(handle)), None
 
 	def drag(self, handle: str, x: float, y: float) -> dict:
 		value = self.value(x)
@@ -107,19 +118,32 @@ class LevelsEditor(Editor):
 
 class CurvesEditor(Editor):
 	HANDLES = ('Blacks', 'Shadows', 'Midtones', 'Highlights', 'Whites')
-	LOW = 50            # bottom of the graph
+	LEFT, LOW, TOP = PAD + 12, 50, 12       # the graph
 
 	def readouts(self) -> list:
-		return [Readout(name, i * 0.25, 6, 2) for i, name in enumerate(self.HANDLES)]
+		wide = self.width - self.LEFT - PAD
+		return [Readout(name, '%.2f' % self.get(name), self.LEFT + wide * i / 4, 25) for i, name in enumerate(self.HANDLES)]
 
-	def describe(self, handle: str) -> str:
-		return super().describe(handle).replace('  ', '\n')
+	def extras(self, ui: Any, p: Any, x: float, y: float) -> None:
+		par = self.comp.par.Channel
+
+		def pick(i: int) -> None:
+			if par.mode == ParMode.CONSTANT:
+				par.menuIndex = i
+
+		ui.kit().segments(ui, ('editor', 'channel'), x + self.width - 14 - 168, y + 4, 168, 22, [
+			(label, 'Curve of %s.' % ('all three channels' if not i else label.lower()))
+			for i, label in enumerate(('RGB', 'Red', 'Green', 'Blue'))], par.menuIndex, pick)
 
 	def pick(self, x: float, y: float) -> Optional[str]:
-		return self.HANDLES[int(round(self.value(x) * 4))]
+		return self.HANDLES[int(round(clamp((x - self.LEFT) / (self.width - self.LEFT - PAD)) * 4))]
+
+	def grip(self, handle: str, x: float, y: float) -> tuple:
+		"""They only move up and down."""
+		return x, self.LOW + self.get(handle) * (self.height - self.TOP - self.LOW)
 
 	def drag(self, handle: str, x: float, y: float) -> dict:
-		return {handle: clamp((y - self.LOW) / (self.height - HEAD - 6 - self.LOW))}
+		return {handle: clamp((y - self.LOW) / (self.height - self.TOP - self.LOW))}
 
 
 class HistogramEditor(Editor):
@@ -127,8 +151,7 @@ class HistogramEditor(Editor):
 		return tuple(self.effect.handles)
 
 	def readouts(self) -> list:
-		names = self.effect.handles
-		return [Readout(n, i / max(len(names) - 1, 1), 6) for i, n in enumerate(names)][:LABELS]
+		return [Readout(self.comp.par[n].label, '%.2f' % self.get(n), self.at(self.get(n)), 21) for n in self.effect.handles]
 
 	def pick(self, x: float, y: float) -> Optional[str]:
 		names = self.effect.handles
@@ -146,36 +169,36 @@ class HueEditor(Editor):
 	HANDLES = ('Target', 'Range')
 
 	def readouts(self) -> list:
-		return [Readout('Target', 0, 6), Readout('Range', 1, 6),
-		        Readout('"Before"', 0.012, -HEAD - 18, 1, INK), Readout('"After"', 0.012, 32, 1, INK)]
-
-	def describe(self, handle: str) -> str:
-		if handle == 'Target':
-			return 'Target  %d\u00B0' % round(self._target()[0] * 360)
-		return 'Range  \u00B1%d\u00B0' % round(self.get('Range'))
+		hue = self._target()[0]
+		return [Readout('Before', '', PAD + 10, self.height - 19, 'inside'), Readout('After', '', PAD + 10, 43, 'inside'),
+		        Readout('Target', '%d\u00B0' % round(hue * 360), self.at((hue + 0.5) % 1), 17),
+		        Readout('Range', '\u00B1%d\u00B0' % round(self.get('Range')), self.width - PAD, 17, 'right')]
 
 	def _target(self) -> tuple:
 		return colorsys.rgb_to_hsv(*(clamp(self.get('Target' + s)) for s in 'rgb'))
 
 	def pars(self, handle: str) -> list:
-		return [self.comp.par['Target' + s] for s in 'rgb'] if handle == 'Target' else \
-			[self.comp.par.Range]
+		return [self.comp.par['Target' + s] for s in 'rgb'] if handle == 'Target' else [self.comp.par.Range]
+
+	def _nearestPlace(self, x: float, y: float) -> tuple:
+		hue, reach = self._target()[0] + 0.5, min(self.get('Range') / 360, 0.4999)
+		top, bottom = self.height - 45, 57
+		places = [('Target', hue % 1, top), ('Range', (hue - reach) % 1, bottom), ('Range', (hue + reach) % 1, bottom)]
+		return min(places, key=lambda q: math.hypot(self.at(q[1]) - x, q[2] - y))
 
 	def pick(self, x: float, y: float) -> Optional[str]:
-		hue, reach = self._target()[0], self.get('Range') / 360
-		top, bottom = self.height - HEAD - 36, 66
-		places = [('Target', hue, top), ('Range', (hue - reach) % 1, bottom),
-		          ('Range', (hue + reach) % 1, bottom)]
-		return min(places, key=lambda p: math.hypot(PAD + p[1] * (self.width - 2 * PAD) - x, p[2] - y))[0]
+		return self._nearestPlace(x, y)[0]
+
+	def grip(self, handle: str, x: float, y: float) -> tuple:
+		return self.at(self._nearestPlace(x, y)[1]), None
 
 	def drag(self, handle: str, x: float, y: float) -> dict:
 		hue, saturation, value = self._target()
+		at = (self.value(x) + 0.5) % 1
 		if handle == 'Range':
-			away = abs((self.value(x) - hue + 0.5) % 1 - 0.5) * 360
-			return {'Range': clamp(away, 1, 180)}
+			return {'Range': clamp(abs((at - hue + 0.5) % 1 - 0.5) * 360, 1, 180)}
 		# A grey target has no hue to turn.
-		rgb = colorsys.hsv_to_rgb(self.value(x), saturation if saturation > 0.05 else 1.0,
-		                          value if value > 0.05 else 1.0)
+		rgb = colorsys.hsv_to_rgb(at, saturation if saturation > 0.05 else 1.0, value if value > 0.05 else 1.0)
 		return {'Target' + s: v for s, v in zip('rgb', rgb)}
 
 
@@ -184,15 +207,20 @@ class WheelsEditor(Editor):
 	STRENGTH = 0.5      # as in editors/wheels
 
 	def _wheel(self, index: int) -> tuple:
-		column, room = self.width / 3, self.height - HEAD - 34
-		return ((index + 0.5) * column - 14, 34 + room * 0.5,
-		        min(room * 0.5 - 6, column * 0.5 - 30))
+		"""Middle, and the radius the handle moves in"""
+		column = self.width / 3
+		radius = min((self.height - 60) * 0.5, column * 0.5 - 30)
+		return (index + 0.5) * column, self.height / 2 + 20, radius
 
-	def readouts(self) -> list:
-		return [Readout(name, None, 8) for name in self.HANDLES[::2]]
-
-	def describe(self, handle: str) -> str:
-		return '%s  %s' % (handle, ' '.join('%.2f' % p.eval() for p in self.pars(handle)))
+	def extras(self, ui: Any, p: Any, x: float, y: float) -> None:
+		top, bottom = y + BAR, y + BAR + self.height
+		for i, name in enumerate(self.HANDLES[::2]):
+			cx, _, radius = self._wheel(i)
+			p.text(name, x + self.width / 3 * i + 14, top + 18, 'strong', ui.G.text)
+			for k, par in enumerate(self.pars(name)):
+				at = x + cx + (k - 1) * min((radius + 16) * 0.68, 58)
+				p.box(at - 18, bottom - 14.5, 5, 5, getattr(ui.C, ('red', 'green', 'blue')[k]), r=2.5)
+				p.text('%.2f' % par.eval(), at - 9, bottom - 12, 'value', ui.G.text)
 
 	def pars(self, handle: str) -> list:
 		return [self.comp.par[handle.split(' ')[0] + s] for s in 'rgb']
@@ -200,9 +228,21 @@ class WheelsEditor(Editor):
 	def pick(self, x: float, y: float) -> Optional[str]:
 		index = int(clamp(x / self.width * 3, 0, 2))
 		cx, cy, radius = self._wheel(index)
-		if x > cx + radius + 11:
+		if y < 46 and abs(x - cx) < radius + 22:
 			return self.HANDLES[index * 2 + 1]
-		return self.HANDLES[index * 2] if math.hypot(x - cx, y - cy) < radius + 8 else None
+		return self.HANDLES[index * 2] if math.hypot(x - cx, y - cy) < radius + 4 else None
+
+	def grip(self, handle: str, x: float, y: float) -> tuple:
+		name = handle.split(' ')[0]
+		cx, cy, radius = self._wheel(self.HANDLES.index(name) // 2)
+		r, g, b = (self.get(name + s) for s in 'rgb')
+		level = (r + g + b) / 3
+		if handle.endswith('level'):
+			return cx + (clamp(level, 0, 2) - 1) * (radius + 11), None
+		r, g, b = ((v - level) / self.STRENGTH for v in (r, g, b))
+		px, py = (r - 0.5 * (g + b)) * 2 / 3, (g - b) / math.sqrt(3)
+		k = (radius - 14) / max(math.hypot(px, py), 1)
+		return cx + px * k, cy + py * k
 
 	def drag(self, handle: str, x: float, y: float) -> dict:
 		name = handle.split(' ')[0]
@@ -210,9 +250,9 @@ class WheelsEditor(Editor):
 		rgb = [self.get(name + s) for s in 'rgb']
 		level = sum(rgb) / 3
 		if handle.endswith('level'):
-			new = clamp(1 + (y - cy) / radius, 0, 2)
+			new = clamp(1 + (x - cx) / (radius + 11), 0, 2)
 			return {name + s: max(v - level + new, 0) for s, v in zip('rgb', rgb)}
-		px, py = (x - cx) / radius, (y - cy) / radius
+		px, py = (x - cx) / (radius - 14), (y - cy) / (radius - 14)
 		k = self.STRENGTH / max(math.hypot(px, py), 1)
 		s60 = math.sqrt(3) / 2
 		apart = (px, -0.5 * px + s60 * py, -0.5 * px - s60 * py)
@@ -223,11 +263,19 @@ EDITORS = {'levels': LevelsEditor, 'curves': CurvesEditor, 'histogram': Histogra
            'hue': HueEditor, 'wheels': WheelsEditor}
 
 
+def theme_glsl(theme: dict) -> str:
+	"""The greys and colours of theme.json as constants for the editors"""
+	lines = ['const vec3 %s = vec3(%.5f);' % (name.upper(), v / 255) for name, v in theme['grey'].items()]
+	lines += ['const vec3 %s = vec3(%s);' % (name.upper(), ', '.join('%.5f' % (v / 255) for v in color))
+	          for name, color in theme['color'].items()]
+	return '\n'.join(lines)
+
+
 class EditorExt:
 	def __init__(self, ownerComp: COMP) -> None:
 		self.ownerComp = ownerComp
-		self._held = None
-		self._lastPress = (None, 0.0)
+		# Where a handle is dragged to: with Shift it moves less than the mouse
+		self._mouse = (0.0, 0.0)
 
 	def onDestroyTD(self) -> None:
 		pass
@@ -236,9 +284,8 @@ class EditorExt:
 		pass
 
 	def show(self, comp: Optional[COMP], effect: Any) -> bool:
-		"""Draws the editor of an effect. False when it has none."""
+		"""Writes the shader of an effect's editor. False when it has none."""
 		owner, stack = self.ownerComp, self.ownerComp.parent.CompStack
-		self._held = None
 		if comp is None or effect is None or not effect.editor:
 			self._clear()
 			return False
@@ -246,9 +293,10 @@ class EditorExt:
 		source = owner.op('editors/' + effect.editor)
 		if source is None or effect.editor not in EDITORS:
 			raise compiler.LibraryError('%s: there is no editor %s' % (effect.type, effect.editor))
+		theme = json.loads(owner.op('../theme').text)
 		text, uniforms = compiler.compile_editor(
 			effect, compiler.Instance(comp.name, effect.type), source.text,
-			stack.op('effects/common').text, owner.op('editors/shared').text)
+			stack.op('effects/common').text, theme_glsl(theme) + '\n' + owner.op('editors/shared').text)
 		image = '../../passes/probe' if stack.op('passes/probe') else '../../passes/in1'
 		if owner.op('image').par.top.val != image:
 			owner.op('image').par.top = image
@@ -259,56 +307,105 @@ class EditorExt:
 		stack.ext.CompStack.bindUniforms(draw, uniforms, "parent.CompStack.op('stack/%s').par.%s")
 		if draw.par.pixeldat.eval().text != text:
 			draw.par.pixeldat.eval().text = text
-		owner.op('heading').par.text = effect.label
-		self._placeLabels(EDITORS[effect.editor](comp, effect).readouts())
-		self.hover()
+			self.mark(None)
 		return True
 
-	def readout(self, index: int) -> str:
-		"""What label number `index` says. The labels ask for it in an expression, so that they
-		follow the parameters like the shader does."""
-		editor = self._editor()
-		readouts = editor.readouts() if editor else []
-		if index >= len(readouts):
-			return ''
-		text = readouts[index].text
-		return text.strip('"') if text.startswith('"') else editor.describe(text)
-
-	# Called by mouse_callbacks
-
-	def press(self) -> None:
-		editor = self._editor()
-		handle = self._pick(editor, *self._mouse('u', 'v'))
-		if handle is None or editor.locked(handle):
+	def draw(self, p: Any, x: float, y: float, w: float, h: float) -> None:
+		"""The title, the values and the places for the mouse. The graph is there already."""
+		ui = self._ui()
+		editor = self._editor(w, h - BAR)
+		if editor is None:
 			return
-		now = time.monotonic()
-		if self._lastPress[0] == handle and now - self._lastPress[1] < DOUBLE_CLICK:
-			self._lastPress = (None, 0.0)
-			for par in editor.pars(handle):
-				par.val = par.default
-			return
-		self._lastPress = (handle, now)
-		self._held = handle
-		self._markHandle(editor, handle)
-		self.move()
-
-	def move(self) -> None:
-		editor = self._editor() if self._held else None
-		if editor is not None:
-			for name, value in editor.drag(self._held, *self._mouse('u', 'v')).items():
-				editor.comp.par[name].val = value
-
-	def release(self) -> None:
-		self._held = None
-		self.hover()
-
-	def hover(self) -> None:
-		if self._held:
-			return
-		editor = self._editor() if self.ownerComp.panel.rollover.val else None
-		self._markHandle(editor, self._pick(editor, *self._mouse('rollu', 'rollv')))
+		values = tuple(q.eval() for q in editor.comp.customPars if q.page.name == 'Effect' and q.style != 'TOP')
+		key = (x, y, w, h, editor.comp.name, editor.effect.type, values, ui.hotIn('editor'))
+		ui.cached(('editor',), key, lambda: self._draw(ui, p, editor, x, y, w, h))
 
 	# Private
+
+	def _draw(self, ui: Any, p: Any, editor: Editor, x: float, y: float, w: float, h: float) -> None:
+		G = ui.G
+		name = p.text(editor.effect.label, x + 14, y + 15, 'strong', G.ink)
+		hot = ui.hotIn('editor', 'handle')
+		# It may still be one of the editor that was here before.
+		locked = hot is not None and hot[2] in editor.handles() and editor.locked(hot[2])
+		hint = '%s is driven from elsewhere' % editor.pars(hot[2])[0].label if locked else HINT
+		if w > 420 and type(editor) is not CurvesEditor:
+			p.text(hint, x + w - 14, y + 15, 'label', ui.C.expression if locked else G.faint + 8, 'right', w=w - name - 40)
+		self._write(ui, p, editor, x, y + h, w)
+		for part in editor.handles():
+			about = {'title': part if ' ' in part else editor.pars(part)[0].label, 'help': editor.pars(part)[0].help,
+			         'keys': 'Drag to change   Shift fine   Double-click resets', 'cursor': 'linkselect'}
+			# The graph finds them, their own box is nothing.
+			ui.hit(('editor', 'handle', part), x, y + BAR, 0.01, 0.01, press=lambda e, part=part: self._press(part, e, x, y + h),
+			       drag=lambda e, part=part: self._drag(part, e, x, y + h), double=lambda e, part=part: self._reset(part), **about)
+		def find(mx: float, my: float) -> Optional[tuple]:
+			part = editor.pick(mx - x, y + h - my)
+			return ('editor', 'handle', part) if part else None
+
+		ui.hit(('editor', 'graph'), x, y + BAR, w, h - BAR, title=editor.effect.label, help='Drag the handles.', find=find)
+		editor.extras(ui, p, x, y)
+
+	def _write(self, ui: Any, p: Any, editor: Editor, x: float, bottom: float, w: float) -> None:
+		"""The values, in a row where they do not cover each other"""
+		G, rows = ui.G, {}
+		for r in editor.readouts():
+			if r.align == 'inside':
+				p.text(r.name, x + r.x, bottom - r.y, 'label', 16)
+				continue
+			first = p.width(r.name, 'label') + 6
+			wide = first + p.width(r.value, 'value')
+			left = r.x - (wide if r.align == 'right' else wide / 2)
+			rows.setdefault(r.y, []).append([clamp(left, PAD - 4, w - PAD + 4 - wide), wide, first, r])
+		for y, row in rows.items():
+			row.sort(key=lambda item: item[3].x)
+			for a, b in zip(row, row[1:]):
+				b[0] = max(b[0], a[0] + a[1] + 14)
+			limit = w - PAD + 4
+			for item in reversed(row):
+				item[0] = min(item[0], limit - item[1])
+				limit = item[0] - 14
+			for left, _, first, r in row:
+				p.text(r.name, x + left, bottom - y, 'label', G.dim)
+				p.text(r.value, x + left + first, bottom - y, 'value', G.ink)
+
+	def mark(self, handle: Optional[str]) -> None:
+		"""Lights up the handle the mouse would take."""
+		editor = self._editor(*self._size())
+		number = -1 if editor is None or handle not in editor.handles() or editor.locked(handle) else \
+			editor.handles().index(handle)
+		par = self.ownerComp.op('draw').par.color0rgbr
+		if par.val != number:
+			par.val = number
+
+	def _press(self, handle: str, e: Any, x: float, bottom: float) -> None:
+		editor = self._editor(*self._size())
+		if editor is None:
+			return
+		px, py = e.x - x, bottom - e.y
+		hx, hy = editor.grip(handle, px, py)
+		on = abs(hx - px) <= GRIP and (hy is None or abs(hy - py) <= GRIP)
+		self._mouse = (hx, py if hy is None else hy) if on else (px, py)
+		if not on:
+			self._drag(handle, e, x, bottom)
+
+	def _size(self) -> tuple:
+		at = self._ui().layout()
+		return at.w, at.editor - BAR
+
+	def _drag(self, handle: str, e: Any, x: float, bottom: float) -> None:
+		editor = self._editor(*self._size())
+		if editor is None or handle not in editor.handles() or editor.locked(handle):
+			return
+		by = 0.1 if e.fine else 1.0
+		self._mouse = self._mouse[0] + e.dx * by, self._mouse[1] - e.dy * by
+		for name, value in editor.drag(handle, *self._mouse).items():
+			editor.comp.par[name].val = value
+
+	def _reset(self, handle: str) -> None:
+		editor = self._editor(*self._size())
+		if editor and not editor.locked(handle):
+			for par in editor.pars(handle):
+				par.reset()
 
 	def _clear(self) -> None:
 		"""The effect may be gone, nothing can keep pointing at it. The cook drops the error of a
@@ -321,49 +418,13 @@ class EditorExt:
 		draw.par.pixeldat.eval().text = BLANK
 		draw.cook(force=True)
 
-	def _pick(self, editor: Optional[Editor], x: float, y: float) -> Optional[str]:
-		"""The handle for a place. The title above the editor has none."""
-		return editor.pick(x, y) if editor and y < editor.height - HEAD else None
+	def _ui(self) -> Any:
+		return self.ownerComp.parent.StackUI.ext.StackUI
 
-	def _markHandle(self, editor: Optional[Editor], handle: Optional[str]) -> None:
-		"""Shows which handle the mouse would take, or why it cannot."""
-		locked = handle is not None and editor.locked(handle)
-		number = -1 if handle is None or locked else editor.handles().index(handle)
-		hint = '%s follows an expression or export' % editor.describe(handle).split('  ')[0].split('\n')[0] \
-			if locked else HINT
-		for par, value in ((self.ownerComp.op('draw').par.color0rgbr, number),
-		                   (self.ownerComp.op('hint').par.text, hint)):
-			if par.val != value:
-				par.val = value
-
-	def _placeLabels(self, readouts: list) -> None:
-		for i in range(LABELS):
-			label = self.ownerComp.op('label%d' % (i + 1))
-			label.par.display = i < len(readouts)
-			if i >= len(readouts):
-				continue
-			r = readouts[i]
-			# Without an x the editor has a column for each label.
-			x = (i + 0.5) / len(readouts) if r.x is None else r.x
-			inset = 0 if r.x is None else PAD * (1 - 2 * x)
-			align = 'left' if x < 0.1 else 'right' if x > 0.9 else 'center'
-			before, after = {'left': (0, 180), 'center': (-90, 90), 'right': (-180, 0)}[align]
-			label.par.alignx = align
-			label.par.leftanchor = label.par.rightanchor = x
-			label.par.leftoffset, label.par.rightoffset = inset + before, inset + after
-			label.par.bottomanchor = label.par.topanchor = 0 if r.y >= 0 else 1
-			label.par.bottomoffset, label.par.topoffset = r.y, r.y + 16 * r.lines
-			label.par.fontcolorr = label.par.fontcolorg = label.par.fontcolorb = r.grey
-
-	def _mouse(self, u: str, v: str) -> tuple:
-		panel = self.ownerComp.panel
-		return getattr(panel, u).val * self.ownerComp.width, getattr(panel, v).val * self.ownerComp.height
-
-	def _editor(self) -> Optional[Editor]:
+	def _editor(self, w: float, h: float) -> Optional[Editor]:
 		stack = self.ownerComp.parent.CompStack
-		name = stack.par.Selected.eval()
-		comp = stack.op('stack/' + name) if name else None
+		comp = stack.ext.CompStack.selectedComp()
 		effect = stack.ext.CompStack.library().get(comp.par.Fxtype.eval()) if comp else None
 		if effect is None or effect.editor not in EDITORS:
 			return None
-		return EDITORS[effect.editor](comp, effect, self.ownerComp.width, self.ownerComp.height)
+		return EDITORS[effect.editor](comp, effect, w, h)

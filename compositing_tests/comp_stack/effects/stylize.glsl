@@ -3,7 +3,8 @@
 //@par Type menu 4 "Type" {Soften|Box Sharpen|Diamond Sharpen|Laplace|Sobel|Prewitt|Kirsch|Shadow} The kernel.
 //@par Invert toggle 0 "Invert" Negative of the result. Sobel inverted is Photoshop's Find Edges.
 	vec3 v[9];
-	for (int i = 0; i < 9; i++) v[i] = tex(SRC, uv + vec2(i % 3 - 1, 1 - i / 3) * PX).rgb;
+	// From the bottom row up, as Blender applies them: Kirsch and Shadow are not symmetric.
+	for (int i = 0; i < 9; i++) v[i] = tex(SRC, uv + vec2(i % 3 - 1, i / 3 - 1) * PX).rgb;
 	vec3 cross4 = v[1] + v[3] + v[5] + v[7], corners = v[0] + v[2] + v[6] + v[8];
 	vec3 r = v[4];
 	if (Type == 0) r = (4.0 * v[4] + 2.0 * cross4 + corners) / 16.0;
@@ -29,7 +30,7 @@
 //@par Color toggle 0 "Keep Color" Off gives a grey relief.
 	vec2 d = vec2(cos(radians(Angle)), sin(radians(Angle))) * Height * 0.5 * PX;
 	vec3 k = (tex(SRC, uv - d).rgb - tex(SRC, uv + d).rgb) * Amount;
-	return vec4(Color ? max(c.rgb + luma(k), 0.0) : vec3(luma(k) + 0.5) * c.a, c.a);
+	return vec4(max(Color ? c.rgb + luma(k) : vec3(luma(k) + 0.5) * c.a, 0.0), c.a);
 
 //@effect glow "Glow" sample noblend
 //@help Light spilling from the bright areas, like Blender's Bloom.
@@ -125,7 +126,8 @@
 	n = n + m - 1.0;
 	if (!Color) n = n.rrr;
 	float l = clamp(luma(c.rgb), 0.0, 1.0);
-	return vec4(c.rgb + n * Amount * mix(1.0, 4.0 * l * (1.0 - l), Midtones), c.a);
+	n *= Amount * mix(1.0, 4.0 * l * (1.0 - l), Midtones);
+	return vec4(max(c.rgb + n, min(c.rgb, 0.0)), c.a);
 
 //@effect halftone "Halftone" sample
 //@help Printed dots.
@@ -140,7 +142,8 @@
 		vec2 q = m * p / Size, cell = floor(q) + 0.5;
 		vec4 s = tex(SRC, (transpose(m) * cell * Size) / RES);
 		float dark = 1.0 - clamp(Mode == 1 ? s[k] : luma(s.rgb), 0.0, 1.0);
-		float r = sqrt(dark) * 0.75;
+		// The dots of a solid black reach the corners of their cells with their edge outside.
+		float r = sqrt(dark) * mix(0.75, max(0.75, 0.7072 + Softness), dark * dark);
 		ink[k] = 1.0 - smoothstep(r - Softness, r + Softness, length(q - cell));
 		ink[k] *= smoothstep(0.0, 0.02, dark);
 	}

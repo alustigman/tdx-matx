@@ -220,9 +220,57 @@ class Light(Pixels):
 			self.close(render(image, (name, {'Threshold': 0.3}), 'levels'), lit, message=name)
 
 
+def ramp(width=256):
+	image = np.ones((8, width, 4), 'f4')
+	image[..., :3] = np.linspace(0, 1, width)[None, :, None]
+	return image
+
+
+class Limits(Pixels):
+	def test_threshold_is_black_or_white(self):
+		def at(value, level):
+			return render(flat(value, value, value), ('threshold', {'Level': level}))[0, 0, 0]
+		self.assertEqual([at(v / 255, 128 / 255) for v in (127, 128, 129)], [0, 1, 1])
+		self.assertEqual([at(1, 1), at(0.99, 1), at(0, 0)], [1, 0, 1])
+		soft = render(ramp(), ('threshold', {'Softness': 0.5}))[0, :, 0]
+		self.assertAlmostEqual(soft[127], 0.5, 1)
+		self.assertGreaterEqual(np.diff(soft).min(), 0)
+
+	def test_curves_stay_between_black_and_white(self):
+		steep = render(ramp(), ('curves', {'Shadows': 0, 'Highlights': 1}))[..., :3]
+		self.assertEqual((steep.min(), steep.max()), (0, 1))
+		self.close(render(ramp(), 'curves'), ramp())
+		self.assertAlmostEqual(render(flat(3, 3, 3), 'curves')[0, 0, 0], 3, 3)
+
+	def test_nothing_darker_than_black(self):
+		edge = flat(0, 0, 0)
+		edge[:, W // 2:, :3] = 1
+		for image in (flat(0, 0, 0), flat(0.02, 0.02, 0.02), edge):
+			for stack in (('grain', {'Amount': 1, 'Midtones': 0}), 'grain', ('emboss', {'Amount': 5}),
+			              ('emboss', {'Amount': 5, 'Color': 1})):
+				self.assertGreaterEqual(render(image, stack).min(), 0, stack)
+
+	def test_halftone_prints_solid_black_and_white(self):
+		for mode in (0, 1):
+			for softness in (0.01, 0.15, 1.0):
+				pars = {'Mode': mode, 'Softness': softness}
+				self.close(render(flat(0, 0, 0), ('halftone', pars)), flat(0, 0, 0), message=pars)
+				self.close(render(flat(1, 1, 1), ('halftone', pars)), flat(1, 1, 1), message=pars)
+
+	def test_lens_distortion_never_turns_back(self):
+		image = np.ones((65, 65, 4), 'f4')
+		image[..., 0] = np.linspace(0, 1, 65)
+		for amount in (-0.9, -0.6, -0.3, -0.01, 0, 0.01, 0.5, 1):
+			bent = render(image, ('lens_distortion', {'Distortion': amount, 'Dispersion': 0}))
+			corner = np.array([bent[i, i, 0] for i in range(65)])
+			self.assertGreater(np.diff(corner).min(), 0, amount)
+			self.assertAlmostEqual(corner[32], 0.5, 3)
+
+
 class Kernels(Pixels):
 	def test_against_blender(self):
-		"""The kernels of node_composite_filter.cc, top row first."""
+		"""The kernels of node_composite_filter.cc. Blender 5.2 applies their first row to the pixels
+		below, renders of it were compared with these."""
 		image = noise()
 		image[..., 3] = 1
 		edge = {3: np.full((3, 3), -1 / 8) + np.diag([0, 9 / 8, 0]),
@@ -230,13 +278,14 @@ class Kernels(Pixels):
 		        5: np.array([[1, 0, -1]] * 3), 6: np.array([[5, -3, -2]] * 3)}
 
 		def apply(kernel):
-			rows = image[::-1, :, :3]       # the first row of the array is the bottom of the image
-			total = sum(kernel[j, i] * rows[j:H - 2 + j, i:W - 2 + i] for j in range(3) for i in range(3))
-			return total[::-1]
+			# The first row of the array is the bottom of the image.
+			return sum(kernel[j, i] * image[j:H - 2 + j, i:W - 2 + i, :3] for j in range(3) for i in range(3))
 
 		for kind, kernel in edge.items():
 			wanted = np.hypot(apply(kernel), apply(kernel.T))
 			self.close(render(image, ('filter', {'Type': kind}))[1:-1, 1:-1, :3], wanted, 5e-3, kind)
+		shadow = apply(np.array([[1, 2, 1], [0, 1, 0], [-1, -2, -1]]))
+		self.close(render(image, ('filter', {'Type': 7}))[1:-1, 1:-1, :3], np.maximum(shadow, 0), 5e-3)
 
 	def test_no_edges_in_a_flat_image(self):
 		for kind in (3, 4, 5, 6):

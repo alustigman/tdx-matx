@@ -53,7 +53,10 @@
 	for (int i = 0; i < 3; i++) {
 		float k = Distortion + float(i - 1) * Dispersion;
 		float zoom = Fit ? 1.0 / (1.0 + max(Distortion + Dispersion, 0.0) * 2.0 * 0.5) : 1.0;
-		vec4 s = texEdge(SRC, p * (1.0 + k * dot(p, p) * 0.5) * zoom * 0.5 + 0.5, Edge);
+		// The two are alike near 0. Below it the first would turn back before the corners.
+		float b = min(-k, 0.98) * dot(p, p) * 0.5;
+		float bend = k > 0.0 ? 1.0 - b : 1.0 / (1.0 + b);
+		vec4 s = texEdge(SRC, p * bend * zoom * 0.5 + 0.5, Edge);
 		r[i] = s[i];
 		r.a = max(r.a, s.a);
 	}
