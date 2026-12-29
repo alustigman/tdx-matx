@@ -30,18 +30,20 @@ SHOW = {
 	'sharpen': {'Amount': 3.0}, 'unsharp_mask': {'Amount': 4.0}, 'high_pass': {'Contrast': 3.0}, 'glow': {'Threshold': 0.35, 'Intensity': 2.0, 'Size': 40.0},
 	'emboss': {'Height': 2.0, 'Amount': 2.0}, 'streaks': {'Threshold': 0.45, 'Intensity': 2.2}, 'sun_beams': {'Threshold': 0.35, 'Intensity': 2.0},
 	'chromatic_aberration': {'Amount': 14.0}, 'vignette': {'Amount': 1.0, 'Size': 0.35}, 'grain': {'Amount': 0.45, 'Seed': 3.0},
-	'halftone': {'Size': 7.0}, 'crystallize': {'Size': 18.0}, 'dilate_erode': {'Distance': 6.0},
+	'halftone': {'Size': 8.0}, 'crystallize': {'Size': 18.0}, 'dilate_erode': {'Distance': 6.0},
 	'transform': {'Scale': (0.7, 0.7), 'Rotate': 18.0}, 'crop': {'Left': 0.2, 'Right': 0.2, 'Top': 0.12, 'Bottom': 0.12},
 	'corner_pin': {'Topleft': (0.2, 0.9), 'Topright': (0.95, 0.75), 'Bottomleft': (0.05, 0.1), 'Bottomright': (0.8, 0.2)},
 	'lens_distortion': {'Distortion': 0.7, 'Dispersion': 0.1}, 'pinch_bulge': {'Amount': 0.9}, 'twirl': {'Angle': 160.0},
-	'wave': {'Amplitude': (9.0, 0.0), 'Length': 50.0}, 'displace': {'Amount': (60.0, 60.0)},
+	'wave': {'Amplitude': (9.0, 0.0), 'Length': 50.0}, 'displace': {'Amount': (25.0, 25.0)},
 	'chroma_key': {'Key': (0.3, 0.38, 0.12), 'Tolerance': 0.25}, 'luma_key': {'Low': 0.1, 'High': 0.4},
 	'color_key': {'Key': (0.35, 0.05, 0.2), 'Hue': 0.12, 'Saturation': 0.6, 'Value': 0.6}, 'color_spill': {'Channel': 1},
 	'posterize': {'Steps': 4}, 'threshold': {'Level': 0.22, 'Softness': 0.03}, 'polar': {}, 'kaleidoscope': {}, 'shape_mask': {'Shape': 1},
 }
 # Effects that need an image with transparent parts, and layers other than the second input
 CUT_OUT = ('drop_shadow', 'stroke', 'background', 'dilate_erode')
-LAYERS = {'displace': 'in3', 'defocus': 'in4', 'map_uv': 'in4', 'difference_key': 'in4'}
+LAYERS = {'displace': 'smooth_map', 'defocus': 'in4', 'map_uv': 'in4', 'difference_key': 'in4'}
+# Effects that show little on the dark parts of the image
+BRIGHT = ('halftone',)
 FINISH = """layout(location = 0) out vec4 fragColor;
 void main() {
 	vec4 c = texture(sTD2DInputs[0], vUV.st);
@@ -62,6 +64,16 @@ def bake(stack: COMP) -> None:
 		top.par.outputresolution = 'custom'
 		top.par.resolutionw, top.par.resolutionh = SOURCE
 		top.nodeX, top.nodeY = 0, -200 * i
+	bright = home.create(levelTOP, 'bright')
+	bright.setInputs([home.op('in1')])
+	bright.par.brightness1, bright.par.gamma1 = 2, 1.3
+	bright.nodeX, bright.nodeY = 200, 0
+	# The noise is too fine for a small picture: this small it is read as soft waves.
+	smooth = home.create(selectTOP, 'smooth_map')
+	smooth.par.top = '../../in3'
+	smooth.par.outputresolution = 'custom'
+	smooth.par.resolutionw, smooth.par.resolutionh = 16, 9
+	smooth.nodeX, smooth.nodeY = 200, -400
 	compiler, common = stack.op('fx_compiler').module, stack.op('effects/common').text
 	for i, effect in enumerate(library.values()):
 		_render(home, compiler, common, library, effect, i)
@@ -72,7 +84,7 @@ def _render(home: COMP, compiler: Any, common: str, library: dict, effect: Any, 
 	show = SHOW.get(effect.type, {})
 	layers = {p.name: LAYERS.get(effect.type, 'in2') for p in effect.params if p.type == 'layer'}
 	passes = compiler.compile_stack([compiler.Instance('fx', effect.type, layers)], library, common)
-	image = home.op('in2' if effect.type in CUT_OUT else 'in1')
+	image = home.op('in2' if effect.type in CUT_OUT else 'bright' if effect.type in BRIGHT else 'in1')
 	tops = []
 	for k, data in enumerate(passes):
 		top = home.create(glslmultiTOP, '%s_%d' % (effect.type, k))
