@@ -85,7 +85,7 @@ Evaluate Shader declares every attribute the graph reads on its GLSL MAT's Attri
 
 ### Limits
 
-- The nodes build GLSL MATs. The path tracer target (below) is Python only so far: no node makes one yet.
+- The nodes build GLSL MATs, and materials for one path tracer (below).
 - No GLSL TOP target, no vertex-stage nodes (displacement), no node groups yet.
 - Transparency (Transparent BSDF, a Mix Shader towards nothing) needs **Blending** turned on by hand on the Evaluate Shader's `glsl_mat` (Common page).
 - A Sampler, Triplanar, Normal Map or Color Ramp without a TOP renders flat magenta until a TOP is set.
@@ -121,7 +121,22 @@ A shading node returns a **closure**: its lit radiance and alpha. Each shading n
 
 ### Materials for a path tracer
 
-`generate_library()` in `core/codegen.py` turns the same graphs into materials for a path tracer that runs in a GLSL POP. A path tracer lights the surface itself, so there a closure describes the surface (colour, metallic, roughness, specular, normal, emission, weight, alpha) instead of its lit colour. The result is one GLSL library holding every material, numbered in the order the graphs were given, plus tables of the TOPs and uniforms to bind on the GLSL POP's pages (TouchDesigner declares those itself).
+The same Evaluate Shaders are materials for the Path Tracer COMP of td-pathtracing, a realtime path tracer for TouchDesigner:
+
+1. Have MATX (or the development `/matx`) and `PathTracer.tox` in one project.
+2. Give the path tracer's material table a `matx` column. In the row of a material, put the path of its Evaluate Shader, relative to the network the table is in. Rows without one keep their constants.
+3. Look at **MATX Status** on the path tracer's Inputs page: it names the rows that could not be used, and the attributes the scene lacks.
+
+Values changed in Edit mode show at once. Changing the graph recompiles the path tracer's shader, which takes a few seconds with several materials in use. What the scene's POPs need to have, and the limits, are in that project's README.
+
+**How it works, and other path tracers.** `core/td_trace.py` collects the graphs and binds their TOPs and uniforms on the path tracer's GLSL POP; `generate_library()` in `core/codegen.py` writes the GLSL. A path tracer lights the surface itself, so there a closure describes the surface (colour, metallic, roughness, specular, normal, emission, weight, alpha) instead of its lit colour. The result is one GLSL library holding every material, numbered in the order the graphs were given. Any GLSL POP that traces rays can use it:
+
+```python
+trace = op.Matx.op('core/td_trace').module
+library = trace.library_for([op('evaluate_gold'), op('evaluate_wood')])   # library['numbers']: their numbers by path
+trace.bind(library, op('glsl_path'))                                      # first the TOPs and uniforms ...
+op('matx_library').text = library['library']                              # ... then the GLSL that reads them
+```
 
 The path tracer traces the rays, tells the library what a ray hit, and shades what it gets back:
 
@@ -144,7 +159,7 @@ MatxVertex corner(uint prim, uint k)      // the scene's triangles are on input 
 // after a ray query hit triangle `prim`
 matxSetTriangle(corner(prim, 0), corner(prim, 1), corner(prim, 2),
                 rayQueryGetIntersectionBarycentricsEXT(q, true), rayDirection, pixelSizeAtTheHit);
-MatxClosure s = matxEval(TDInPrim_MatxId(1, prim));          // an int attribute on the primitives
+MatxClosure s = matxEval(material);                          // e.g. from an attribute of the primitives
 
 light += throughput * s.emission;
 if (matxRandom() >= s.alpha) { /* go straight on */ }
@@ -154,7 +169,9 @@ else { /* scatter: throughput *= s.weight * BSDF * cosine / pdf */ }
 - Every node works in both renderers. Texture, colour, math and input nodes give the same values as in the GLSL MAT.
 - Instance Info and Instance Attribute read `matxInstance`, which holds the index, colour, location and custom attributes of the copy that was hit: set it before `matxEval()` if a material uses them.
 - Ambient Occlusion calls `float matxOcclusion(vec3 position, vec3 normal, float radius)`, which is yours to write: the share of rays around the normal that hit nothing within the radius.
-- Edit and Baked exist here too: pass each graph through `edit_graph()` or `baked_graph()` of `core/matx.py` before `generate_library()`.
+- `matxSeeThrough(material)` tells whether rays can go through a material at all, `matxAlpha(material)` is its alpha alone and `matxEmission(material)` its emission alone. Use these for shadow rays and for sampling emitters: a compiler copies `matxEval()`, with every node of every material, to each place that calls it.
+- After `matxEval()`, `matxAverage` holds the average albedo, reflectance and roughness of mixed shaders: guides for a denoiser. Where `matxNoisy(material)` is true the emission comes from random rays, so a denoiser should smooth it.
+- Edit and Baked exist here too: `library_for()` follows each Evaluate Shader's Mode.
 - Toon BSDF and Shader To RGB work on the lit colour, which a path tracer doesn't have yet when it evaluates a material. They ask for it with `matxDirectLight()`, so they see direct light only, no bounces, and give their result as emission.
 - Mix Shader and Add Shader pick one of their shaders at random for each hit, so the path tracer always has a single surface to shade.
 - Bump always works as in High quality. `pixelSizeAtTheHit` (hit distance times the angle of a pixel) is the detail it resolves.
@@ -186,9 +203,9 @@ Each node is one file, `glsl/nodes/<Type>.glsl`: a header of `// @...` lines dec
 void matx_Sampler(sampler2D image, vec3 vector, out vec3 color, out float alpha) { ... }
 ```
 
-The header is the only declaration: codegen, the node's Script DATs and the builder all read it. The full list of header lines (`@menu`, `@uniform`, `@attrib`, `@enable`, `@differentiate`, `@requires`, ...) is in the docstring of `core/codegen.py`. Shared helpers live in `glsl/lib/` (`view`, `lighting`, `hash`, `fbm`) and are pulled in with `// @requires <name>`.
+The header is the only declaration: codegen, the node's Script DATs and the builder all read it. The full list of header lines (`@menu`, `@uniform`, `@attrib`, `@enable`, `@differentiate`, `@requires`, `@alpha`, `@emission`, ...) is in the docstring of `core/codegen.py`. Shared helpers live in `glsl/lib/` (`view`, `lighting`, `hash`, `fbm`) and are pulled in with `// @requires <name>`.
 
-One file serves the GLSL MAT and the path tracer. Where they have to differ, put the path tracer's version in an `#ifdef MATX_TRACE ... #else ... #endif`; codegen keeps only the target's branch. Shading nodes need one, and so does anything using screen derivatives.
+One file serves the GLSL MAT and the path tracer. Where they have to differ, put the path tracer's version in an `#ifdef MATX_TRACE ... #else ... #endif`; codegen keeps only the target's branch. Shading nodes need one, and so does anything using screen derivatives. A shading node also lists the inputs its alpha comes from (`@alpha`, unless it is an input called alpha) and those its emission comes from (`@emission`), so that shadow and light rays run only that part of a graph.
 
 Press **Build** on `/matx` (Matx page) after adding a file. Build generates `snippets/` and `nodes/`, upgrades every copy of a node in the project, and writes each node's menu label and group into the TDFam family. It only adds or updates DATs and parameters, so it never overwrites values you set. Editing an existing snippet needs no Build: every node of that type re-cooks.
 
@@ -196,7 +213,7 @@ Press **Build** on `/matx` (Matx page) after adding a file. Build generates `sni
 
 - `python -m unittest discover -s tests` runs the pure-Python tests (no TouchDesigner needed), including one that generates every snippet through every output.
 - `python core/codegen.py examples/noise_pbr.json out` writes the shaders for a graph to `out.vert` and `out.frag`.
-- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile, and `check_values()` compares rendered values with known answers (both sides of a surface, ramp ends, NaN). `compare_targets()` compares every node with what a Baked GLSL MAT renders at the same pixels: in Edit mode, and in the path tracer library in both modes, tracing the bench's plane in a GLSL POP. It needs a GPU with hardware ray tracing; `all_menus=True` covers every menu item, a few node types at a time.
+- Inside TouchDesigner, `tests/td_bench.py` drives the test bench at `/matx/scratch/rig`. `op.Matx.op('scratch/rig/harness').module.compile_all()` compiles every node type on a real GLSL MAT and returns `{}` when all of them compile, and `check_values()` compares rendered values with known answers (both sides of a surface, ramp ends, NaN). `compare_targets()` compares what every node renders in Edit mode with Baked. Given the path of td-pathtracing's `release/PathTracer.tox`, it also compares both modes with what that path tracer shows at the same pixels, and `check_tracer(path)` compares its transparency, mixes, reflections and emitters with known answers. These two need a GPU with hardware ray tracing. `all_menus=True` covers every menu item; TouchDesigner does not respond while the tests run (minutes).
 
 ### Release
 

@@ -691,6 +691,7 @@ def build_all(matx_comp: COMP) -> list:
 	ensure_build_button(matx_comp, report)
 	_ensure_core_dat(matx_comp, 'td_release', RELEASE_MODULE, (0, -400), report)
 	bake = _ensure_core_dat(matx_comp, 'td_bake', 'core/td_bake.py', (400, -400), report).module
+	_ensure_core_dat(matx_comp, 'td_trace', 'core/td_trace.py', (800, -400), report)
 	snippets = matx_comp.op('snippets') or matx_comp.create(baseCOMP, 'snippets')
 	library = matx_comp.op('nodes') or matx_comp.create(baseCOMP, 'nodes')
 	migrate_renamed_types(library, snippets, report)

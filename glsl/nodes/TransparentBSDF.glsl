@@ -2,6 +2,7 @@
 // @category Shader
 // @in vec3 color = 1.0
 // @out closure bsdf
+// @alpha color
 // See-through surface: white is fully transparent, black is opaque black. Mix it with another
 // shader to cut holes. The GLSL MAT needs Blending on (Common page) for alpha to show.
 void matx_TransparentBSDF(vec3 color, out MatxClosure bsdf)

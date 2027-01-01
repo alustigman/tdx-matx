@@ -24,6 +24,8 @@ Snippet files (glsl/nodes/*.glsl) start with a header of `// @key value` lines:
     // @attrib vec3 attribute = Tex texcoord   (a geometry attribute chosen by name, see below)
     // @enable c if operation multiply_add wrap   (when a parameter is in use, see below)
     // @differentiate height by filter_width if quality high   (see below)
+    // @alpha color              (path tracer: the inputs a shading node's alpha comes from, see below)
+    // @emission emission emission_strength   (the same for the light it emits)
 
 The graph's `output` ([node_id, socket]) is the surface the shader renders. A closure output
 supplies radiance and alpha; any other value is shaded as emission, converted to vec4 like any
@@ -82,10 +84,11 @@ and everything it defines get a suffix made from the text (see custom_snippet), 
 never clash.
 
 There are three targets. generate() writes the vertex and pixel shaders of a GLSL MAT.
-generate_library() writes the materials of a path tracer: GLSL functions that tell what the surface
-is like where a ray hit, for a compute shader (a GLSL POP) that traces the rays and lights the
-surface itself. generate_bake() puts that same library in a GLSL MAT that draws a graph's output as an
-image, laid out by the geometry's texture coordinates. Snippets and helpers are shared. Where they have to differ they say so with
+generate_library() writes the materials of a path tracer (td-pathtracing's Path Tracer COMP, through
+core/td_trace.py): GLSL functions that tell what the surface is like where a ray hit, for a compute
+shader (a GLSL POP) that traces the rays and lights the surface itself. generate_bake() puts that same
+library in a GLSL MAT that draws a graph's output as an image, laid out by the geometry's texture
+coordinates. Snippets and helpers are shared. Where they have to differ they say so with
 
     #ifdef MATX_TRACE       (or #ifndef MATX_TRACE)
     ...
@@ -103,6 +106,10 @@ which is resolved here, so neither target's source contains the other's branch. 
 - There are no screen derivatives: @differentiate always applies, whatever its `if`.
 - A @sampler marked `raster` does not exist: the function's parameter goes in an #ifndef MATX_TRACE.
 - What an instance is comes from matxInstance.
+- Most rays only need a surface's alpha, or its emission: matxAlpha() and matxEmission() run just the
+  part of the graph these come from. A shading node says which of its inputs that is with @alpha (an
+  input called alpha counts without it) and @emission; its other inputs are left out. One with shader
+  inputs mixes those, so all of its inputs count. A shading node without any is opaque, or emits nothing.
 """
 import hashlib
 import re
@@ -196,12 +203,13 @@ def parse_snippet(text):
 	attribs=[(type,name,default attribute,flavor)], ranges={input: (low, high)},
 	enables={parameter: [(menu, [items], True for `if` / False for `unless`)]},
 	kinds={output: 'vector' | 'color'} (from `@out vec3 result vector`),
-	differentiate={input: (by input or None, menu or None, [items])}, category, body).
+	differentiate={input: (by input or None, menu or None, [items])}, alpha=[inputs], emission=[inputs],
+	category, body).
 	A default is a float, a list of floats, an attribute name or None. @enable only drives the
 	node's UI: the shader is the same whatever is greyed out."""
 	snip = {'type': None, 'samplers': [], 'ins': [], 'outs': [], 'attrs': [], 'requires': [],
 	        'uniforms': [], 'driven': {}, 'menus': [], 'attribs': [], 'ranges': {}, 'enables': {},
-	        'kinds': {}, 'differentiate': {}, 'category': None, 'raster_samplers': []}
+	        'kinds': {}, 'differentiate': {}, 'category': None, 'raster_samplers': [], 'alpha': [], 'emission': []}
 	body = []
 	for line in text.splitlines():
 		m = re.match(r'\s*//\s*@(\w+)\s*(.*?)\s*$', line)
@@ -213,6 +221,8 @@ def parse_snippet(text):
 			snip['type'] = rest
 		elif key == 'category':
 			snip['category'] = rest or None
+		elif key in ('alpha', 'emission'):
+			snip[key] = rest.split()
 		elif key == 'in':
 			m2 = re.match(r'(\w+)\s+(\w+)(?:\s*=\s*([^\[]+?))?(?:\s*\[\s*(\S+)\s+(\S+)\s*\])?$', rest)
 			if not m2 or m2.group(1) not in TYPES:
@@ -933,11 +943,16 @@ TRACE_READS = [(re.compile(a), b) for a, b in (
 RASTER_ONLY = re.compile(r'\b(?:iVert|gl_Frag\w+|dFd[xy]\w*|fwidth\w*|uTD\w+|TDFrontFacing|TDPixelColor'
                          r'|TD(?:Env)?Lighting\w*|TDInstance\w*|TD_NUM_\w*LIGHTS)\b')
 
+# What a node's function calls when it needs rays of its own.
+OWN_RAYS = re.compile(r'\bmatx(?:DirectLight|Occlusion)\s*\(')
+
 TRACE_CLOSURE = '''\
 // What the surface is like where the ray hit. The path tracer shades it:
 //   L += throughput * emission;
 //   with probability 1 - alpha the ray goes straight on, as if nothing was there;
 //   otherwise it scatters: throughput *= weight * BSDF * cosine / pdf.
+// One that decides about alpha while it still looks for the nearest hit adds emission / alpha instead,
+// at the hits it accepts, and gets it from matxAlpha().
 struct MatxClosure
 {
 	vec3 color;        // base colour: the diffuse albedo, or a metal's reflectance
@@ -1079,11 +1094,88 @@ void matxSetTriangle(MatxVertex a, MatxVertex b, MatxVertex c, vec2 barycentrics
 }}
 '''
 
+TRACE_PARTS = '''\
+// Whether rays can go through material `material` at all: where this is false its alpha counts as 1.
+// (A vertex colour's alpha does not make a PBR see-through by itself: connect it to Alpha.)
+bool matxSeeThrough(int material)
+{{
+	switch (material)
+	{{
+{through}
+	}}
+	return false;
+}}
+
+// Whether any material is see-through. When none is, rays do not have to look at what they pass.
+bool matxAnySeeThrough()
+{{
+	return {any};
+}}
+
+// matxEval(material).alpha, without the rest: for rays that look for what stops them. 1 where
+// matxSeeThrough() is false.
+float matxAlpha(int material)
+{{
+	float alpha = 1.0;
+	matxAtPixel(vec2(0.0));
+	switch (material)
+	{{
+{alphas}
+	}}
+	return clamp(alpha, 0.0, 1.0);
+}}
+
+// matxEval(material).emission, without the rest: for sampling an emitter as a light. Emission that needs
+// rays of its own (Toon BSDF, Shader To RGB, Ambient Occlusion) is left out: it is no light source.
+vec3 matxEmission(int material)
+{{
+	vec3 emission = vec3(0.0);
+	matxAtPixel(vec2(0.0));
+	switch (material)
+	{{
+{emissions}
+	}}
+	return emission;
+}}
+
+// Whether the emission is random by itself, because it needs rays of its own: something for a denoiser to
+// smooth, not detail to keep.
+bool matxNoisy(int material)
+{{
+	switch (material)
+	{{
+{noisy}
+	}}
+	return false;
+}}
+'''
+
 TRACE_PICK = '''\
+// What the surface is on average, set by matxEval(): the shader it returns can be one picked at random, which
+// would make the guide images of a denoiser noisy. (Of shaders mixed more than once, the last mix counts.)
+struct MatxAverage
+{
+	vec3 diffuse;      // albedo
+	vec3 specular;     // reflectance at normal incidence
+	float roughness;
+};
+MatxAverage matxAverage;
+bool matx_picked;
+
+MatxAverage matx_average(MatxClosure s)
+{
+	return MatxAverage(s.color * (1.0 - s.metallic), mix(vec3(0.08 * s.specular), s.color, s.metallic), s.roughness);
+}
+
 // One of two shaders, picked at random in proportion to their weights, standing for their sum.
 MatxClosure matx_pick(MatxClosure a, MatxClosure b)
 {
 	float weight = a.weight + b.weight;
+	MatxAverage x = matx_average(a), y = matx_average(b);
+	float share = weight > 0.0 ? b.weight / weight : 0.0;
+	matxAverage = MatxAverage(mix(x.diffuse, y.diffuse, share), mix(x.specular, y.specular, share),
+	                          mix(x.roughness, y.roughness, share));
+	matx_picked = true;
 	MatxClosure picked = matxRandom() * weight < a.weight ? a : b;
 	picked.weight = weight;
 	picked.emission = a.emission + b.emission;
@@ -1100,10 +1192,13 @@ MatxClosure matxEval(int material)
 {{
 	MatxClosure s = MatxClosure(vec3(0.0), 0.0, 1.0, 0.0, matxGeometricNormal, vec3(1.0, 0.0, 1.0), 0.0, 1.0);
 	matxAtPixel(vec2(0.0));
+	matx_picked = false;
 	switch (material)
 	{{
 {cases}
 	}}
+	if (!matx_picked)
+		matxAverage = matx_average(s);
 	s.alpha = clamp(s.alpha, 0.0, 1.0);
 	// the nodes' weight includes the coverage, which the path tracer applies by choosing to scatter
 	s.weight = s.alpha > 0.0 ? s.weight / s.alpha : 0.0;
@@ -1143,6 +1238,76 @@ def _with_prefix(graph, prefix):
 	return dict(graph, nodes=nodes, output=link(graph['output']))
 
 
+def _see_through(graph, snippets):
+	"""GLSL condition for the graph's surface to have an alpha below 1 somewhere: 'true', 'false' or a test
+	of the uniforms that hold alphas. It errs on the side of 'true': only shaders known to be opaque are."""
+	nodes = graph['nodes']
+
+	def closure(nid):
+		node = nodes[nid]
+		sn = snippets[node['type']]
+		if node.get('code') or sn['alpha']:   # a node's own shader can do anything
+			return {'true'}
+		terms = set()
+		for (ty, name, default) in sn['ins']:
+			v = node.get('inputs', {}).get(name, default)
+			if ty == CLOSURE:
+				terms |= closure(v[0]) if is_link(v) else {'true'}   # nothing connected is empty
+			elif name == 'alpha':
+				if name in node.get('uniforms', {}) and not is_link(v):
+					terms.add('uMatx_%s < 1.0' % _var(nid, name))
+				elif not isinstance(v, (int, float)) or v < 1.0:
+					terms.add('true')
+		return terms
+
+	root, socket = graph['output']
+	ty = _output_type(graph, snippets)
+	terms = closure(root) if ty == CLOSURE else {'true'} if ty == 'vec4' else set()
+	return 'true' if 'true' in terms else ' || '.join(sorted(terms)) or 'false'
+
+
+def _output_type(graph, snippets):
+	"""The abstract type of the graph's surface."""
+	root, socket = graph['output']
+	node = graph['nodes'][root]
+	sn = custom_snippet(node['code']) if node.get('code') else snippets[node['type']]
+	return {name: t for (t, name) in sn['outs']}[socket]
+
+
+def _part(graph, snippets, part):
+	"""The graph with only the links and uniforms its surface's `part` ('alpha' or 'emission') comes from,
+	or None when none of its shaders emits. The other inputs of its shaders have constants."""
+	nodes = dict(graph['nodes'])
+	found = []
+
+	def closure(nid):
+		node = nodes[nid]
+		sn = snippets[node['type']]
+		inner = [name for (ty, name, _) in sn['ins'] if ty == CLOSURE]
+		if node.get('code'):
+			found.append(nid)
+			return
+		if inner:
+			for name in inner:
+				v = node.get('inputs', {}).get(name)
+				if is_link(v):
+					closure(v[0])
+			return
+		keep = sn[part] + [name for (_, name, _) in sn['ins'] if name == part == 'alpha']
+		if keep:
+			found.append(nid)
+		inputs = {name: v for name, v in node.get('inputs', {}).items() if name in keep}
+		# a default can be an attribute: these cost next to nothing
+		inputs.update({name: 0.0 for (_, name, default) in sn['ins'] if name not in keep and default is None})
+		nodes[nid] = dict(node, inputs=inputs,
+		                  uniforms={k: v for k, v in node.get('uniforms', {}).items() if k in keep})
+
+	if _output_type(graph, snippets) != CLOSURE:
+		return graph
+	closure(graph['output'][0])
+	return dict(graph, nodes=nodes) if found or part == 'alpha' else None
+
+
 def generate_library(graphs, snippets, lib=None):
 	"""The materials of a path tracer, one per graph and numbered in that order, as GLSL to #include in
 	the compute shader of a GLSL POP. The path tracer defines matxRandom(), describes each hit with
@@ -1155,6 +1320,7 @@ def generate_library(graphs, snippets, lib=None):
 	the library does not. Each member read by name comes with a `#define MATX_HAS_<member>`."""
 	lib = lib or {}
 	functions, seen, materials = [], set(), []
+	through, noisy, parts = [], [], {'alpha': [], 'emission': []}
 	samplers, uniforms, named, geo = [], [], {}, {}
 	for i, graph in enumerate(graphs):
 		try:
@@ -1162,7 +1328,9 @@ def generate_library(graphs, snippets, lib=None):
 				raise MatxError('upstream node failed: ' + graph['error'])
 			if not graph.get('output'):
 				raise MatxError('graph has no output node')
-			b = _build(_with_prefix(graph, 'm%d_' % i), snippets, lib, trace=True)
+			graph = _with_prefix(graph, 'm%d_' % i)
+			b = _build(graph, snippets, lib, trace=True)
+			see_through = _see_through(graph, snippets)
 			for (key, source) in b['functions']:
 				if key not in seen:
 					functions.append(_trace_reads(source, key))
@@ -1180,11 +1348,35 @@ def generate_library(graphs, snippets, lib=None):
 			raise MatxError('material %d: %s' % (i, e))
 		materials.append('MatxClosure matx_material_%d()\n{\n%s\n\treturn %s;\n}\n'
 		                 % (i, body, trace_surface(b['surface'], b['surface_type'])))
+		if see_through != 'false':
+			through.append((i, see_through))
+		if any(OWN_RAYS.search(source) for (_, source) in b['functions']):
+			noisy.append(i)
+		for part, ty in (('alpha', 'float'), ('emission', 'vec3')):
+			reduced = _part(graph, snippets, part) if part == 'emission' or see_through != 'false' else None
+			if reduced is None:
+				continue
+			b = _build(reduced, snippets, lib, trace=True)
+			if part == 'emission' and any(OWN_RAYS.search(source) for (_, source) in b['functions']):
+				continue
+			materials.append('%s matx_%s_%d()\n{\n%s\n\treturn (%s).%s;\n}\n' % (
+				ty, part, i, _trace_reads('\n'.join(b['body']), 'the graph'),
+				trace_surface(b['surface'], b['surface_type']), part))
+			parts[part].append(i)
 
 	lines = ['// generated by tdx-matx -- do not edit']
 	lines += ['#define MATX_HAS_%s' % m for m in named]
 	lines += ['', TRACE_CLOSURE, _trace_head([(t, m) for (m, t) in named.items()]) + '\n' + TRACE_PICK]
-	lines += functions + materials + [_trace_eval(len(materials))]
+	conditions = dict(through)
+
+	def cases(rows):
+		return '\n'.join(['\t\tcase %d: %s' % row for row in rows] + ['\t\tdefault: break;'])
+	lines += functions + materials + [_trace_eval(len(graphs)), TRACE_PARTS.format(
+		through=cases([(i, 'return %s;' % t) for i, t in through]),
+		any='true' if 'true' in conditions.values() else ' || '.join(sorted(set(conditions.values()))) or 'false',
+		alphas=cases([(i, 'if (%s) alpha = matx_alpha_%d(); break;' % (conditions[i], i)) for i in parts['alpha']]),
+		emissions=cases([(i, 'emission = matx_emission_%d(); break;' % i) for i in parts['emission']]),
+		noisy=cases([(i, 'return true;') for i in noisy]))]
 	return {'library': '\n'.join(lines),
 	        'samplers': [[u, path] for (_, u, path) in samplers],
 	        'uniforms': [[u, path, par, page, ty] for (ty, u, path, par, page) in uniforms],

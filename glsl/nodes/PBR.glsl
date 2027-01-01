@@ -12,6 +12,7 @@
 // @in float emission_strength = 1.0 [0 10]
 // @in vec3 normal = world_normal
 // @out closure bsdf
+// @emission emission emission_strength
 // @attr color
 // @requires lighting
 // TouchDesigner's PBR material as a shading node, following the PBR MAT's exported shader:

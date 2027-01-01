@@ -9,7 +9,9 @@ EvaluateShader fed by the graph_json DAT. From a textport or a script:
 	H.sheet([(label, type, kwargs), ...], 'C:/tmp/sheet.png')   # contact sheet of rendered variants (POP plane)
 	H.use_ball(True)                      # a sphere instead of the SOP plane
 	H.check_values()                      # rendered values against known answers, {} when all match
-	H.compare_targets()                   # GLSL MAT and path tracer library, in Edit and Baked mode, {} when equal
+	H.compare_targets()                   # Edit against Baked mode of the GLSL MAT, {} when equal
+	H.compare_targets('C:/.../td-pathtracing/release/PathTracer.tox')   # and what that path tracer shows, in both modes
+	H.check_tracer('C:/.../PathTracer.tox')   # shaders in the path tracer against known answers, {} when all match
 """
 import json
 import math
@@ -220,59 +222,6 @@ def use_ball(on=True):
 	geo.op('rectangle_plane').render = geo.op('rectangle_plane').display = not on
 
 
-# Traces the POP plane (input 1, triangles) from the rig's camera, one ray per point of input 0 through
-# the pixels uPixels (first x, first y, step x, step y) of the render, uSide in a row, and outputs the
-# emission of material 0.
-TRACER = '''
-float matxRandom() { return 0.5; }
-
-vec3 matxDirectLight(MatxClosure s) { return s.color * (1.0 - s.metallic) * 0.25; }
-
-float matxOcclusion(vec3 position, vec3 normal, float radius) { return 0.5; }
-
-MatxVertex corner(uint prim, uint k)
-{
-	uint p = TDInputPointIndex(1, prim * 3 + k);
-	MatxVertex v = matxVertex(TDIn_P(1, p), TDIn_N(1, p));
-	v.uv = TDIn_Tex(1, p);
-	v.color = TDIn_Color(1, p);
-	v.worldSpaceTangent = TDIn_T(1, p);
-#ifdef MATX_HAS_attr_Color
-	v.attr_Color = TDIn_Color(1, p);
-#endif
-	return v;
-}
-
-void main()
-{
-	uint id = TDIndex();
-	if (id >= TDNumElements())
-		return;
-	uint side = uint(uSide);
-	vec2 pixel = uPixels.xy + uPixels.zw * vec2(id % side, id / side) + 0.5;
-	matxWindow = pixel / uResolution;
-	matxInstance.location = uLocation;
-	matxTransforms.camInverse[3] = vec4(uCamera, 1.0);
-	matxTransforms.cam[3] = vec4(-uCamera, 1.0);
-	float size = 2.0 * uTan / uResolution.x;   // of a pixel at distance 1
-	vec3 ray = vec3((pixel - 0.5 * uResolution) * size, -1.0);
-	rayQueryEXT q;
-	rayQueryInitializeEXT(q, uScene, gl_RayFlagsOpaqueEXT, 0xFF, uCamera, 0.001, normalize(ray), 100.0);
-	while (rayQueryProceedEXT(q)) {}
-	vec3 res = vec3(-1.0);
-	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
-	{
-		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
-		matxSetTriangle(corner(prim, 0), corner(prim, 1), corner(prim, 2),
-		                rayQueryGetIntersectionBarycentricsEXT(q, true), ray,
-		                size * rayQueryGetIntersectionTEXT(q, true));
-		res = matxEval(0).emission;
-	}
-	P[id] = res;
-}
-'''
-
-
 def _varied_graph(node_type, out, menus=None):
 	"""node_type fed with values that change over the plane, through its output `out`."""
 	cg = op.Matx.op('core/codegen').module
@@ -311,78 +260,139 @@ def _varied_graph(node_type, out, menus=None):
 	return graph
 
 
-def _bind_library(cb, pop, library, own):
-	"""Binds the TOPs and uniforms of a generate_library() result on a GLSL POP whose first `own` vectors
-	are the tracer's."""
-	pop.seq.sampler.numBlocks = max(1, len(library['samplers']))
-	for i, (uniform, path) in enumerate(library['samplers']):
-		pop.par['sampler%dname' % i], pop.par['sampler%dtop' % i] = uniform, path
-		pop.par['sampler%dextendu' % i] = pop.par['sampler%dextendv' % i] = 'repeat'
-	for page, (seq, suffixes, _) in cb.UNIFORM_PAGES.items():
-		rows = [u for u in library['uniforms'] if u[3] == page]
-		first = own if page == 'vector' else 0
-		getattr(pop.seq, seq).numBlocks = max(1, first + len(rows))
-		for i, (uniform, path, par, _, ty) in enumerate(rows, first):
-			if page == 'vector':
-				pop.par['vec%dtype' % i] = ty
-			cb._bind_block(pop, '%s%d' % (seq, i), suffixes, uniform, op(path), par)
+class _Tracer:
+	"""td-pathtracing's Path Tracer COMP, loaded in the rig for a while: `with _Tracer(rig, tox) as tracer`. It shows
+	the POP plane through the rig's camera, without jitter or lights. Rows of its material table are the tests' (row
+	0) and one per slot, each an Evaluate Shader fed by its own graph."""
+
+	def __init__(self, rig, tox, slots=8):
+		self.rig, self.tox, self.made = rig, tox, []
+		self.slots = slots
+
+	def make(self, ty, name, x, y, **pars):
+		o = self.rig.create(ty, name)
+		o.nodeX, o.nodeY = x, y
+		for k, v in pars.items():
+			o.par[k] = v
+		self.made.append(o)
+		return o
+
+	def triangles(self, name, y, source, mat):
+		"""`source` as triangles with the row `mat` of the material table."""
+		tri = self.make(convertPOP, name, 200, y, convert='quadstotriangles')
+		tri.inputConnectors[0].connect(source)
+		ids = self.make(attributePOP, name + '_ids', 400, y, attrclass='primitive', attr0name='custom', attr0customname='MatId',
+		                attr0value0=mat)
+		ids.inputConnectors[0].connect(tri)
+		return ids
+
+	def __enter__(self):
+		try:
+			self.build()
+		except Exception:
+			self.__exit__()
+			raise
+		return self
+
+	def build(self):
+		rig = self.rig
+		self.table = self.make(tableDAT, 'tmp_materials', 800, -1200)
+		self.table.clear()
+		self.table.appendRow('name base_r base_g base_b roughness emit_r emit_g emit_b metallic matx'.split())
+		self.table.appendRow(['constants', 0, 0, 0, 1, 0, 0, 0, 0, ''])
+		self.graphs, self.evals = [], []
+		for i in range(self.slots):
+			self.graphs.append(self.make(textDAT, 'tmp_graph%d' % i, 0, -1600 - 200 * i))
+			ev = rig.copy(rig.op('eval1'), name='tmp_eval%d' % i)
+			ev.nodeX, ev.nodeY = 400, -1600 - 200 * i
+			self.made.append(ev)
+			ev.inputConnectors[0].connect(self.graphs[i])
+			self.evals.append(ev)
+			self.table.appendRow(['slot%d' % i, 0, 0, 0, 1, 0, 0, 0, 0, ev.name])
+		plane = self.make(selectPOP, 'tmp_select', 0, -1200, pop=rig.op('geo_pop/null_out'))
+		self.plane = self.triangles('tmp_plane', -1200, plane, 0)
+		# the path tracer always wants an emitter: this one is black and behind the camera
+		self.light = self.make(rectanglePOP, 'tmp_light', 0, -1400, tz=50)
+		self.emitter = self.triangles('tmp_emitter', -1400, self.light, 0)
+		self.comp = rig.loadTox(self.tox)
+		self.made.append(self.comp)
+		self.comp.name, self.comp.nodeX, self.comp.nodeY = 'tmp_tracer', 1200, -1200
+		render = rig.op('render1')
+		for k, v in dict(Emitters=self.emitter, Scene=self.plane, Camera=rig.op('cam1'), Materials=self.table, Lights='',
+		                 Resolution1=render.width, Resolution2=render.height, Bounces=0, Samples=1, Accumulate=False,
+		                 Denoiser='none', Fireflyclamp=0, Directlighting='standard', Indirectlighting='standard').items():
+			self.comp.par[k] = v
+		self.pop = self.comp.op('glsl_path')
+		for i in range(self.pop.seq.vec.numBlocks):
+			if self.pop.par['vec%dname' % i].eval() == 'uJitter':
+				self.pop.par['vec%dvaluex' % i] = self.pop.par['vec%dvaluey' % i] = 0.0
+
+	def __exit__(self, *_):
+		for o in reversed(self.made):
+			if o.valid:
+				for d in list(o.docked):
+					d.destroy()
+				o.destroy()
+
+	def show(self, graphs, mode):
+		"""Puts the graphs in the slots and returns what is wrong with them."""
+		for i, (dat, ev) in enumerate(zip(self.graphs, self.evals)):
+			ev.par.Mode = mode
+			dat.text = json.dumps(graphs[i]) if i < len(graphs) else ''
+			self.table[2 + i, 'matx'] = ev.name if i < len(graphs) else ''
+		self.comp.op('module_matx').module.updateMaterials(self.comp)
+		self.pop.cook(force=True)
+		info = self.comp.op('glsl_path_info')
+		info.cook(force=True)
+		status = self.comp.par.Matxstatus.eval()
+		problems = [l for l in info.text.splitlines() if 'ERROR' in l][:3] or ([self.pop.errors()] if self.pop.errors() else [])
+		return problems + ([status] if '. ' in status else [])
+
+	def image(self, material):
+		"""RGB (height, width, 3), rows from the bottom, with the plane made of row `material` of the table."""
+		import numpy as np
+		self.plane.par.attr0value0 = material
+		self.pop.cook(force=True)
+		w, h = self.comp.par.Resolution1.eval(), self.comp.par.Resolution2.eval()
+		return np.array(list(self.pop.points('Color')))[:, :3].reshape(h, w, 3)
 
 
-def compare_targets(types=None, all_menus=False, tolerance=0.005):
-	"""{type.output [menu item], target: problem} where a node's value is not the one a Baked GLSL MAT
-	renders at the same pixels: in Edit mode, and in the path tracer library in both modes, traced in a
-	GLSL POP with hardware rays. all_menus: every item of every menu instead of the defaults."""
+OFFSET = 100.0   # the path tracer has no negative light: values are shown this much brighter
+
+
+def compare_targets(tracer=None, types=None, all_menus=False, tolerance=0.005):
+	"""{type.output [menu item], target: problem} where a node's value is not the one a Baked GLSL MAT renders at the
+	same pixels: in Edit mode and, with the .tox of td-pathtracing's Path Tracer COMP, in the path tracer in both modes
+	(which needs a GPU with hardware ray tracing). all_menus: every item of every menu instead of the defaults."""
 	import numpy as np
 	rig = me.parent()
-	core = op.Matx.op('core')
-	cg, cb, matx = core.op('codegen').module, core.op('td_eval_callbacks').module, core.op('matx').module
+	cg, cb = (op.Matx.op('core/' + n).module for n in ('codegen', 'td_eval_callbacks'))
 	mode = rig.op('eval1').par.Mode
 	mode_before = mode.eval()
 	snippets, lib = cb.load_library(op.Matx.op('snippets'))
-	render, cam = rig.op('render1'), rig.op('cam1')
+	render = rig.op('render1')
 	before = render.par.format.val, render.par.dither.eval()
-	made = []
+	w, h = render.width, render.height
+	# pixels in the plane's half of the render
+	side = 24
+	x0, y0, dx, dy = int(0.07 * w), int(0.12 * h), int(0.37 * w / side), int(0.76 * h / side)
+	ys, xs = np.meshgrid(y0 + dy * np.arange(side), x0 + dx * np.arange(side), indexing='ij')
+	bad, tests = {}, []
 
-	def make(ty, name):
-		o = rig.create(ty, name)
-		o.nodeX, o.nodeY = 200 * len(made), -1200
-		made.append(o)
-		return o
-	bad = {}
+	def compare(name, expected, got):
+		off = ~(np.abs(got - expected) <= tolerance * np.maximum(1.0, np.abs(expected))).all(axis=-1)
+		if off.any():
+			i = np.unravel_index(np.argmax(off), off.shape)
+			bad[name] = ('%d of %d pixels differ' % (off.sum(), off.size), 'expected', expected[i].round(3).tolist(),
+			             'got', got[i].round(3).tolist())
+
 	try:
 		render.par.format, render.par.dither = 'rgba32float', False
-		w, h = render.width, render.height
-		# pixels in the plane's half of the render
-		side = 24
-		x0, y0, dx, dy = int(0.07 * w), int(0.12 * h), int(0.37 * w / side), int(0.76 * h / side)
-		px = [(x0 + dx * i, y0 + dy * j) for j in range(side) for i in range(side)]
-		rays = make(gridPOP, 'tmp_rays')
-		rays.par.rows = rays.par.cols = side
-		tri = make(convertPOP, 'tmp_plane')
-		tri.par.convert = 'quadstotriangles'
-		sel = make(selectPOP, 'tmp_select')
-		sel.par.pop = rig.op('geo_pop/null_out')
-		tri.inputConnectors[0].connect(sel)
-		pop = make(glslPOP, 'tmp_tracer')
-		pop.inputConnectors[0].connect(rays)
-		pop.inputConnectors[1].connect(tri)
-		pop.par.colpop, pop.par.asname, pop.par.outputattrs = tri, 'uScene', 'P'
-		own = 6
-		origin = rig.op('geo_pop').worldTransform * tdu.Position(0, 0, 0)
-		pop.seq.vec.numBlocks = own
-		for i, (name, ty, value) in enumerate((('uCamera', 'vec3', (cam.par.tx, cam.par.ty, cam.par.tz)),
-		                                       ('uResolution', 'vec2', (w, h)),
-		                                       ('uPixels', 'vec4', (x0, y0, dx, dy)), ('uSide', 'float', (side,)),
-		                                       ('uLocation', 'vec3', tuple(origin)),
-		                                       ('uTan', 'float', (math.tan(math.radians(cam.par.fov / 2)),)))):
-			pop.par['vec%dname' % i], pop.par['vec%dtype' % i] = name, ty
-			for c, v in zip('xyzw', value):
-				pop.par['vec%dvalue%s' % (i, c)] = float(v)
 		for t in types or sorted(snippets):
 			sn = snippets[t]
 			if cg.CLOSURE in [i[0] for i in sn['ins']] or (cg.CLOSURE in [o[0] for o in sn['outs']] and t != 'EmissionShader'):
 				continue
-			if sn['raster_samplers']:   # Ambient Occlusion: each target has its own way, see check_values
+			if sn['raster_samplers']:   # Ambient Occlusion: each target has its own way
 				continue
 			variants = [None]
 			if all_menus and t != 'Bump':
@@ -391,45 +401,98 @@ def compare_targets(types=None, all_menus=False, tolerance=0.005):
 				for (_, out) in sn['outs']:
 					name = '%s.%s%s' % (t, out, ' %s' % menus if menus else '')
 					graph = _varied_graph(t, out, menus)
-
-					def compare(target, got):
-						off = ~(np.abs(got - expected) <= tolerance * np.maximum(1.0, np.abs(expected))).all(axis=1)
-						if off.any():
-							i = int(np.argmax(off))
-							bad[name + ', ' + target] = ('%d of %d pixels differ' % (off.sum(), len(px)), 'expected',
-							                             expected[i].round(3).tolist(), 'got', got[i].round(3).tolist())
-					expected = None
+					images = {}
 					for m in ('bake', 'edit'):
 						mode.val = m
 						problems = set_graph(graph)
 						if problems:
 							bad['%s, MAT %s' % (name, m)] = problems[:3]
 							break
-						image = render.numpyArray()
-						got = np.array([image[y, x, :3] for (x, y) in px])
-						if expected is None:
-							expected = got
-						else:
-							compare('MAT ' + m, got)
-					if problems:
-						continue
-					for m, resolved in (('bake', matx.baked_graph(graph, matx.read_value)), ('edit', matx.edit_graph(graph))):
-						r = cg.generate_library([resolved], snippets, lib)
-						_bind_library(cb, pop, r, own)
-						rig.op('tmp_tracer_compute').text = r['library'] + TRACER
-						pop.cook(force=True)
-						info = rig.op('tmp_tracer_info')
-						info.cook(force=True)
-						errors = [l for l in info.text.splitlines() if 'ERROR' in l]
-						if errors or pop.errors():
-							bad['%s, library %s' % (name, m)] = errors[:3] or pop.errors()
+						images[m] = render.numpyArray()[ys, xs, :3]
+					if len(images) == 2:
+						compare(name + ', MAT edit', images['bake'], images['edit'])
+						tests.append((name, graph, images['bake']))
+		if tracer:
+			with _Tracer(rig, tracer) as tr:
+				for i in range(0, len(tests), tr.slots):
+					batch = tests[i:i + tr.slots]
+					for m in ('bake', 'edit'):
+						shown = [_brighter(graph) for (_, graph, _) in batch]
+						problems = tr.show([graph for (graph, _) in shown], m)
+						if problems:
+							bad['path tracer %s: %s' % (m, ', '.join(name for (name, _, _) in batch))] = problems
 							continue
-						compare('library ' + m, np.array([tuple(p) for p in pop.points('P')]))
+						for k, (name, _, expected) in enumerate(batch):
+							compare('%s, path tracer %s' % (name, m), np.maximum(expected, -shown[k][1]), tr.image(1 + k)[ys, xs] - shown[k][1])
 	finally:
 		render.par.format, render.par.dither = before
 		mode.val = mode_before
-		for o in reversed(made):
-			for d in list(o.docked):
-				d.destroy()
-			o.destroy()
+	return bad
+
+
+def _brighter(graph):
+	"""(The graph with OFFSET added to its output, OFFSET). Emission Shader's stays as it is: it is a shader."""
+	if graph['nodes'][graph['output'][0]]['type'] == 'EmissionShader':
+		return graph, 0.0
+	offset = {'type': 'VectorMath', 'inputs': {'vector_a': list(graph['output']), 'vector_b': [OFFSET] * 3}}
+	return dict(graph, nodes=dict(graph['nodes'], offset=offset), output=['offset', 'vector']), OFFSET
+
+
+def check_tracer(tracer, tolerance=0.02):
+	"""{check: (got, expected)} for the shaders in td-pathtracing's Path Tracer COMP, given as a .tox: means over the plane.
+	The plane is black in the constants of its rows, so a graph that is not used shows too."""
+	bad = {}
+
+	def surface(shader, **nodes):
+		return {'version': 1, 'nodes': dict(nodes, s=shader), 'output': ['s', 'shader' if 'Mix' in shader['type'] or 'Add' in shader['type'] else 'bsdf']}
+
+	def emission(*rgb, strength=1.0):
+		return {'type': 'EmissionShader', 'inputs': {'emissionColor': list(rgb), 'strength': strength}}
+	copper = {'color': [0.7, 0.3, 0.1], 'roughness': 0.4}   # Glossy BSDF: a PBR would multiply it by the plane's vertex colours
+	rig = me.parent()
+	with _Tracer(rig, tracer) as tr:
+		w, h = rig.op('render1').width, rig.op('render1').height
+		ys, xs = slice(int(0.15 * h), int(0.85 * h)), slice(int(0.09 * w), int(0.42 * w))
+
+		def check(name, material, expected):
+			got = tr.image(material)[ys, xs].mean(axis=(0, 1))
+			if any(abs(g - e) > tolerance * max(1.0, e) for g, e in zip(got, expected)):
+				bad[name] = ([round(float(g), 4) for g in got], [round(float(e), 4) for e in expected])
+
+		# what is seen, in front of a wall that glows 1, 2, 3
+		tr.table[1, 'emit_r'], tr.table[1, 'emit_g'], tr.table[1, 'emit_b'] = 1, 2, 3
+		tr.light.par.tz, tr.light.par.sizeu, tr.light.par.sizev = -2, 50, 50
+		graphs = [
+			('Emission', surface(emission(4, 5, 6, strength=0.5)), (2, 2.5, 3)),
+			('Transparent', surface({'type': 'TransparentBSDF', 'inputs': {'color': 1.0}}), (1, 2, 3)),
+			('PBR alpha 0.3, emission 1', surface({'type': 'PBR', 'inputs': {'base_color': 0.0, 'specular_level': 0.0, 'alpha': 0.3, 'emission': 1.0}}),
+			 (1.7, 2.4, 3.1)),
+			('Mix with Transparent', surface({'type': 'MixShader', 'inputs': {'fac': 0.25, 'shader_a': ['e', 'bsdf'], 'shader_b': ['t', 'bsdf']}},
+			                                 e=emission(4, 0, 0), t={'type': 'TransparentBSDF', 'inputs': {}}), (3.25, 0.5, 0.75)),
+			('Mix with nothing', surface({'type': 'MixShader', 'inputs': {'fac': 0.25, 'shader_a': ['e', 'bsdf']}}, e=emission(4, 0, 0)), (3.25, 0.5, 0.75)),
+			('Add', surface({'type': 'AddShader', 'inputs': {'shader_a': ['e', 'bsdf'], 'shader_b': ['f', 'bsdf']}}, e=emission(4, 0, 0), f=emission(1, 2, 0)),
+			 (5, 2, 0))]
+		for m in ('bake', 'edit'):
+			problems = tr.show([g for (_, g, _) in graphs], m)
+			if problems:
+				bad['compile ' + m] = problems
+				continue
+			for k, (name, _, expected) in enumerate(graphs):
+				check('%s, %s' % (name, m), 1 + k, expected)
+
+		# what is lit, by an emitter behind the camera: the constants of a row and the same graph look the same
+		tr.light.par.tz, tr.light.par.sizeu, tr.light.par.sizev = 6, 4, 4
+		tr.table[1, 'emit_r'], tr.table[1, 'emit_g'], tr.table[1, 'emit_b'] = 5, 4, 3
+		tr.comp.par.Bounces = 1
+		problems = tr.show([surface({'type': 'GlossyBSDF', 'inputs': copper}), surface(emission(5, 4, 3))], 'edit')
+		for c, v in zip(('base_r', 'base_g', 'base_b', 'roughness', 'metallic'), copper['color'] + [copper['roughness'], 1]):
+			tr.table[4, c] = v
+		if problems:
+			bad['compile lit'] = problems
+		expected = tr.image(3)[ys, xs].mean(axis=(0, 1))
+		if expected.min() <= 0.001:
+			bad['constants'] = (expected.tolist(), 'lit')
+		check('Glossy against constants', 1, expected)
+		tr.emitter.par.attr0value0 = 2
+		check('Emission as a light', 3, expected)
 	return bad

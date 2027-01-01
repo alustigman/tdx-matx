@@ -520,6 +520,53 @@ class Library(unittest.TestCase):
 		self.assertEqual(r['samplers'], [])
 		self.assertNotIn('sampler2D', re.sub(r'//[^\n]*', '', r['library']))
 
+	@staticmethod
+	def _function(library, name):
+		"""The body of a function of the library."""
+		m = re.search(r'\w+ %s\([^)]*\)\n\{\n(.*?)\n\}\n' % name, library, re.S)
+		return m.group(1) if m else None
+
+	def test_see_through(self):
+		def through(nodes, out=('s', 'bsdf')):
+			library = codegen.generate_library([{'nodes': nodes, 'output': list(out)}], SNIPS, LIB)['library']
+			m = re.search(r'case 0: return (.*);', self._function(library, 'matxSeeThrough'))
+			condition = m.group(1) if m else 'false'
+			self.assertIn('return %s;' % condition, self._function(library, 'matxAnySeeThrough'))
+			self.assertEqual('matx_alpha_0()' in self._function(library, 'matxAlpha'), condition != 'false')
+			return condition
+		pbr = {'type': 'PBR', 'inputs': {}}
+		self.assertEqual(through({'s': pbr}), 'false')
+		self.assertEqual(through({'s': dict(pbr, inputs={'alpha': 0.5})}), 'true')
+		self.assertEqual(through({'s': dict(pbr, uniforms={'alpha': ['/pbr', 'Alpha']})}), 'uMatx_m0_s_alpha < 1.0')
+		noise = {'type': 'NoiseTexture', 'inputs': {}}
+		self.assertEqual(through({'n': noise, 's': dict(pbr, inputs={'alpha': ['n', 'fac']})}), 'true')
+		self.assertEqual(through({'s': {'type': 'TransparentBSDF', 'inputs': {}}}), 'true')
+		mix = {'type': 'MixShader', 'inputs': {'shader_a': ['a', 'bsdf']}}
+		self.assertEqual(through({'a': pbr, 'm': mix}, ('m', 'shader')), 'true')   # with nothing
+		both = dict(mix, inputs={'shader_a': ['a', 'bsdf'], 'shader_b': ['a', 'bsdf']})
+		self.assertEqual(through({'a': pbr, 'm': both}, ('m', 'shader')), 'false')
+		self.assertEqual(through({'n': noise}, ('n', 'fac')), 'false')
+
+	def test_alpha_and_emission_run_only_their_part_of_the_graph(self):
+		nodes = {'color': {'type': 'NoiseTexture', 'inputs': {}}, 'cut': {'type': 'VoronoiTexture', 'inputs': {}},
+		         'glow': {'type': 'MagicTexture', 'inputs': {}},
+		         's': {'type': 'PBR', 'inputs': {'base_color': ['color', 'color'], 'alpha': ['cut', 'distance'],
+		                                         'emission': ['glow', 'color']}}}
+		library = codegen.generate_library([{'nodes': nodes, 'output': ['s', 'bsdf']}], SNIPS, LIB)['library']
+		runs = {part: [t for t in ('NoiseTexture', 'VoronoiTexture', 'MagicTexture')
+		               if 'matx_%s(' % t in self._function(library, 'matx_%s_0' % part)] for part in ('material', 'alpha', 'emission')}
+		self.assertEqual(runs, {'material': ['NoiseTexture', 'VoronoiTexture', 'MagicTexture'],
+		                        'alpha': ['VoronoiTexture'], 'emission': ['MagicTexture']})
+
+	def test_emission_that_needs_rays_is_no_light(self):
+		ao = {'ao': {'type': 'AmbientOcclusion', 'inputs': {}},
+		      's': {'type': 'EmissionShader', 'inputs': {'emissionColor': ['ao', 'ao']}}}
+		for nodes, noisy in ((ao, True), ({'s': {'type': 'ToonBSDF', 'inputs': {}}}, True),
+		                     ({'s': {'type': 'EmissionShader', 'inputs': {}}}, False)):
+			library = codegen.generate_library([{'nodes': nodes, 'output': ['s', 'bsdf']}], SNIPS, LIB)['library']
+			self.assertEqual('case 0' in self._function(library, 'matxNoisy'), noisy)
+			self.assertEqual('case 0' in self._function(library, 'matxEmission'), not noisy)
+
 
 class Custom(unittest.TestCase):
 	"""Nodes that bring their own code (Custom GLSL)."""
