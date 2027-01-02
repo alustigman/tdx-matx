@@ -3,13 +3,14 @@
 All notable changes to tdx-matx are listed here, newest first. Each release on GitHub carries the
 baked library, `MATX-v<version>.tox`, and the notes of its section below.
 
-## [Unreleased]
+## [0.2.0] - 2027-01-01
 
 ### Added
 
 - Evaluate Shaders are materials for the Path Tracer COMP of td-pathtracing: name them in the `matx` column of its
   material table. The nodes describe the surface a ray hit, and the path tracer lights it. Every node works in
   both renderers. `core/td_trace.py` is the interface, for that path tracer or another one in a GLSL POP.
+  The Path Tracer COMP is not public yet; it is planned for a later release.
 - Evaluate Shader has a **Mode**. **Edit** makes every value set on the nodes a uniform, so changing one no
   longer recompiles the shader. **Baked** compiles the values in, except those of nodes with As Uniform on
   and Time, for the fastest shader. New Evaluate Shaders start in Edit, existing ones are set to Baked.
