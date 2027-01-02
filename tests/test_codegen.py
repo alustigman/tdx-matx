@@ -764,6 +764,35 @@ class Graph(unittest.TestCase):
 		self.assertEqual(g['nodes']['n1']['inputs'], {'a': ['n0', 'value_out']})   # a wire wins
 		self.assertEqual(g['nodes']['n1']['pars'], {'b': ['/N', 'B']})
 
+	def test_geometry_default_beats_leftover_parameter(self):
+		# the library's Noise kept a Vector parameter from before its vector defaulted to uv
+		spec = matx.spec_from_snippet(SNIPS['NoiseTexture'])
+		self.assertEqual(spec['geometry'], ['vector'])
+
+		class Par:
+			tupletName, vecIndex = None, 0
+			def __init__(self, name):
+				self.name = name
+
+		class Comp:
+			id, path, par = 7, '/Noise', dict.fromkeys(['Asuniform', 'Dimensions', 'Type', 'Normalize'])
+			def pars(self, pattern):
+				return [Par(pattern[:-1])]   # one of every name
+			def op(self, name):
+				return None
+
+		class Script:
+			def parent(self):
+				return Comp()
+			def clear(self):
+				pass
+
+		script = Script()
+		matx.build_node(script, spec, 'color')
+		pars = matx.parse_graph(script.text)['nodes']['n7']['pars']
+		self.assertNotIn('vector', pars)
+		self.assertEqual(pars['scale'], ['/Noise', 'Scale'])
+
 	def test_samplers_recorded_on_node(self):
 		spec = matx.spec_from_snippet(SNIPS['Sampler'])
 		self.assertEqual(spec['samplers'], {'image': 'sampler2D'})

@@ -144,6 +144,7 @@ def spec_from_snippet(snip):
 	"""Node spec (see make_node) from a codegen.parse_snippet result."""
 	return {'type': snip['type'],
 	        'inputs': {name: t for (t, name, _) in snip['ins']},
+	        'geometry': [name for (_, name, default) in snip['ins'] if isinstance(default, str)],
 	        'outputs': {name: t for (t, name) in snip['outs']},
 	        'samplers': {name: t for (t, name) in snip['samplers']},
 	        'menus': {name: list(items) for (name, items) in snip.get('menus', [])},
@@ -264,6 +265,8 @@ def build_node(scriptOp, spec, out_socket=None):
 	for socket, type_ in spec['inputs'].items():
 		if socket in spec['uniforms'] and (as_uniform or socket in spec.get('driven', ())):
 			uniforms[socket] = [comp.path, par_name(socket)]
+		elif socket in spec.get('geometry', ()):   # reads an attribute such as uv, whatever old parameter is left
+			continue
 		elif type_ != 'closure' and value_pars(comp, par_name(socket)):   # without one the default applies
 			pars[socket] = [comp.path, par_name(socket)]
 	samplers = {name: read_top_path(comp, name) for name in spec.get('samplers', {})}

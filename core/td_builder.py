@@ -320,6 +320,10 @@ def ensure_node_contents(comp: COMP, snip: dict, report: list) -> COMP:
 		label = _label(name)
 		ins.append(_ensure_io(comp, inDAT, 'in_' + name, i, label, kind(snip, ty, name)))
 		if ty == 'closure' or isinstance(default, str):   # closures and attribute defaults: connector only
+			old = matx.value_pars(comp, matx.par_name(name))   # from before the default was an attribute
+			if old:
+				report.append('removed %s.%s, which nothing reads' % (comp.path, old[0].tupletName))
+				old[0].destroy()   # with its tuplet
 			continue
 		help_ = '%s (%s) used when the %s input is not connected.' % (label, ty, label)
 		if name in snip['driven']:

@@ -27,6 +27,8 @@ baked library, `MATX-v<version>.tox`, and the notes of its section below.
 - Materials keep their TOPs and uniforms (Sampler, Color Ramp, Triplanar, Normal Map, Time, As Uniform)
   when a project is opened and when a material is duplicated or loaded from a `.tox`. They read black
   and 0 before, so a Bump whose Strength came from a Value with As Uniform on looked flat.
+- Noise reads the mesh UV when nothing is wired into its Vector, like the other textures. A parameter left over
+  from an early version made it a flat colour.
 - Bump, and Geometry's Normal, no longer shade back faces black.
 - Bump in High quality with a Filter Width of 0 is flat instead of noise.
 - Matcap UV is no longer mirrored on back faces.
